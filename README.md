@@ -1,0 +1,57 @@
+# NWS Alert Map card
+
+A Home Assistant dashboard card that draws every active National Weather Service alert on a map. Hover to list the alerts covering a spot, click or tap for the full text.
+
+![Alert areas over California with two watches listed for one spot](images/screenshot.jpg)
+
+It reads `api.weather.gov` directly, so it needs no integration, account or API key. It covers the United States and its territories.
+
+**Unofficial, and not for life-safety decisions.** Provided as is, with no support promised. MIT license.
+
+## Install
+
+### With HACS (the Marketplace in newer releases)
+
+1. Open HACS, then **⋮ → Custom repositories**.
+2. Paste this repository's address and choose the type **Dashboard**.
+3. Download **NWS Alert Map**, then reload your browser.
+
+### By hand
+
+1. Copy `nws-alert-map-card.js` to `/config/www/`.
+2. **Settings → Dashboards → ⋮ → Resources → Add resource**: URL `/local/nws-alert-map-card.js?v=1`, type **JavaScript module**.
+3. Hard-refresh the browser.
+
+## Add the card
+
+Edit a dashboard, choose **Add card** and pick **NWS Alert Map**. The visual editor covers every option. In YAML:
+
+```yaml
+type: custom:nws-alert-map-card
+area: OK        # every alert in the state; delete this line for your home point only
+height: 500
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `area` | none | State codes, e.g. `OK` or `OK,KS,TX`. Without it: alerts for the home point only. |
+| `fit` | `true` | With `area` set, zoom to fit all alerts. `false` keeps the map centered on home. |
+| `zoom` | `7` | Starting zoom level. |
+| `latitude`, `longitude` | your Home Assistant location | Home point. |
+| `basemap` | `color` | `color`, `gray` or `dark`. Alert colors are not affected. |
+| `height` | `450` | Pixels, or `full` to fill a Panel view. |
+| `refresh` | `120` | Seconds between updates (minimum 30). |
+
+## Reading the map
+
+- **Solid outline:** a polygon NWS drew for that alert.
+- **Dashed outline:** the alert has no polygon, so the card draws the whole forecast or county zones it names. That covers most watches and advisories, and some warnings too. The style shows where the shape came from, not how serious the alert is.
+- **Red status bar:** an update failed or a shape could not be loaded. Do not treat the map as current.
+
+## What it contacts
+
+Your browser connects directly to `api.weather.gov` (alerts and zone shapes), `unpkg.com` (the Leaflet map library) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none.
+
+## Don't rely on this alone
+
+It depends on power, internet, Home Assistant and the NWS service all being up. Keep Wireless Emergency Alerts on and, for overnight tornado warnings, a NOAA Weather Radio.
