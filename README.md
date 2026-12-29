@@ -28,14 +28,14 @@ Edit a dashboard, choose **Add card** and pick **NWS Alert Map**. The visual edi
 
 ```yaml
 type: custom:nws-alert-map-card
-area: OK        # every alert in the state; delete this line for your home point only
+area: OK,TX     # optional: leave out to show the state your home is in
 height: 500
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `area` | none | State codes, e.g. `OK` or `OK,KS,TX`. Without it: alerts for the home point only. |
-| `fit` | `true` | With `area` set, zoom to fit all alerts. `false` keeps the map centered on home. |
+| `area` | your home's state | State codes, e.g. `OK` or `OK,KS,TX`. Set it to add neighboring states. |
+| `fit` | `false` | The map stays centered on home. `true` zooms to fit all alerts instead. |
 | `zoom` | `7` | Starting zoom level. |
 | `latitude`, `longitude` | your Home Assistant location | Home point. |
 | `basemap` | `color` | `color`, `gray` or `dark`. Alert colors are not affected. |

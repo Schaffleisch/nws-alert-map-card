@@ -4,16 +4,16 @@
  * Data comes straight from api.weather.gov, so no integration is required.
  *
  * type: custom:nws-alert-map-card
- * area: OK,KS,TX      # optional: every alert in one or more states. Omit for home point only.
+ * area: OK,KS,TX      # optional: states to show alerts for. Omit for the state the home point is in.
  * latitude: 35.22     # optional: defaults to the Home Assistant location
  * longitude: -97.44   # optional
- * zoom: 7             # optional: initial zoom (with area set, needs fit: false)
- * fit: false          # optional: with area set, stay centered on home instead of fitting all alerts
+ * zoom: 7             # optional: initial zoom (not used with fit: true)
+ * fit: true           # optional: true zooms out to fit all alerts instead of staying centered on home
  * basemap: gray       # optional: color (default), gray or dark. Alert colors are not affected.
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "17"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "18"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -122,8 +122,8 @@ function contains(geometry, x, y) {
 // Fields for Home Assistant's visual card editor. Anything left empty uses the card's default.
 const number = (min, max, step = 1) => ({ number: { min, max, step, mode: "box" } });
 const EDITOR_FIELDS = [
-  { name: "area", selector: { text: {} }, label: "States", helper: "Two-letter codes, e.g. OK or OK,KS,TX. Empty: alerts for the home point only." },
-  { name: "fit", default: true, selector: { boolean: {} }, label: "Zoom to fit all alerts", helper: "Applies when States is set. Turn off to use the center and zoom below." },
+  { name: "area", selector: { text: {} }, label: "States", helper: "Two-letter codes, e.g. OK or OK,KS,TX. Empty: the state your home is in." },
+  { name: "fit", default: false, selector: { boolean: {} }, label: "Zoom to fit all alerts", helper: "Off: the map stays centered on home, at the zoom below." },
   { name: "zoom", default: 7, selector: number(2, 18), label: "Zoom" },
   { name: "latitude", selector: number(-90, 90, "any"), label: "Latitude", helper: "Empty: the Home Assistant location." },
   { name: "longitude", selector: number(-180, 180, "any"), label: "Longitude", helper: "Empty: the Home Assistant location." },
@@ -210,6 +210,20 @@ class NwsAlertMapCard extends HTMLElement {
   _home() {
     const c = this._config;
     return [c.latitude ?? this._hass.config.latitude, c.longitude ?? this._hass.config.longitude];
+  }
+
+  // The state the home point is in, from its county code (OKC109 is in OK). Empty where NWS has none.
+  async _homeState(point) {
+    if (this._state?.point !== point) {
+      let county = "";
+      try {
+        county = (await getJson(`https://api.weather.gov/points/${point}`)).properties.county || "";
+      } catch (err) {
+        if (err.message !== "HTTP 404") throw err; // try again on the next refresh
+      }
+      this._state = { point, code: county.split("/").pop().slice(0, 2) };
+    }
+    return this._state.code;
   }
 
   async _start() {
@@ -302,9 +316,9 @@ class NwsAlertMapCard extends HTMLElement {
     const status = this.shadowRoot.getElementById("status");
     try {
       const [lat, lon] = this._home();
-      const query = this._config.area
-        ? `area=${this._config.area}`
-        : `point=${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
+      const point = `${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
+      const area = this._config.area || (await this._homeState(point));
+      const query = area ? `area=${area}` : `point=${point}`;
       const data = await getJson(`https://api.weather.gov/alerts/active?status=actual&${query}`);
 
       let missing = 0;
@@ -329,9 +343,9 @@ class NwsAlertMapCard extends HTMLElement {
 
       status.className = missing ? "error" : "";
       status.textContent =
-        `${alerts.length} active alert${alerts.length === 1 ? "" : "s"} · checked ${new Date().toLocaleTimeString()}` +
+        `${alerts.length} active alert${alerts.length === 1 ? "" : "s"} ${area ? `in ${area.replaceAll(",", ", ")}` : "at home"} · checked ${new Date().toLocaleTimeString()}` +
         (missing ? ` · ${missing} not fully drawn (zone shape unavailable)` : "") +
-        ` · card v${VERSION}${String(this._config.fit) === "false" ? ", fit off" : ""}`;
+        ` · card v${VERSION}`;
     } catch (err) {
       // Keep the last shapes on screen, but say plainly that they may be old.
       status.className = "error";
@@ -354,8 +368,8 @@ class NwsAlertMapCard extends HTMLElement {
         .addTo(this._shapes);
     }
     const bounds = this._L.geoJSON(this._alerts.filter((a) => a.geometry).map((a) => a.geometry)).getBounds();
-    const fit = String(this._config.fit) !== "false"; // accept false or "false"
-    if (this._config.area && fit && !this._fitted && bounds.isValid()) {
+    const fit = String(this._config.fit) === "true"; // accept true or "true"
+    if (fit && !this._fitted && bounds.isValid()) {
       this._map.fitBounds(bounds);
       this._fitted = true;
     }
