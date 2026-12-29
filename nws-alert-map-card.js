@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "16"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "17"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -40,6 +40,7 @@ const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
 // Filters for the background tiles only; alert shapes are drawn on a separate layer.
 const BASEMAPS = { color: "none", gray: "grayscale(1)", dark: "grayscale(1) invert(1) brightness(0.85)" };
 
+const CLICK_WAIT_MS = 300; // raise this for slower double-clickers
 const zoneCache = new Map(); // zone URL -> promise of geometry
 
 const colorFor = (p) => EVENT_COLORS[p.event] || SEVERITY_COLORS[p.severity] || "#757575";
@@ -177,6 +178,7 @@ class NwsAlertMapCard extends HTMLElement {
   _teardown() {
     clearInterval(this._timer);
     this._timer = null;
+    clearTimeout(this._click);
     this._resize?.disconnect();
     this._map?.remove();
     this._map = null;
@@ -236,6 +238,9 @@ class NwsAlertMapCard extends HTMLElement {
       <style>
         ha-card { display:flex; flex-direction:column; overflow:hidden; ${full ? "height:calc(100vh - var(--header-height, 56px)); height:calc(100dvh - var(--header-height, 56px));" : ""} }
         #map { ${full ? "flex:1; min-height:0;" : `height:${Number(this._config.height)}px;`} isolation:isolate; }
+        /* An arrow is easier to aim than the drag hand: use it over alerts, except mid-drag. */
+        #map.pick { cursor:default; }
+        #map.dragging { cursor:grabbing; }
         .leaflet-tile-pane { filter:${BASEMAPS[this._config.basemap] || "none"}; }
         #status { padding:6px 12px; font-size:13px; }
         #status.error { background:#b00020; color:#fff; }
@@ -270,8 +275,22 @@ class NwsAlertMapCard extends HTMLElement {
       if (e.originalEvent.target.closest?.(".leaflet-control")) return this._tooltip.remove();
       this._hover(e.latlng);
     });
-    this._map.on("mouseout", () => this._tooltip.remove());
-    this._map.on("click", (e) => this._popup(e.latlng));
+    this._map.on("mouseout movestart", () => this._tooltip.remove());
+    // Runs before Leaflet closes an open pop-up, so a click that only dismisses one stays a dismissal.
+    let dismissing = false;
+    this._map.on("preclick", () => { dismissing = Boolean(this._popupLayer && this._map.hasLayer(this._popupLayer)); });
+    // A double-click starts out as a click, so wait a moment before answering one.
+    this._map.on("click", (e) => {
+      clearTimeout(this._click);
+      if (!dismissing) this._click = setTimeout(() => this._popup(e.latlng), CLICK_WAIT_MS);
+    });
+    this._map.on("dblclick", () => clearTimeout(this._click));
+    const container = this._map.getContainer();
+    this._map.on("dragstart", () => {
+      clearTimeout(this._click);
+      container.classList.add("dragging");
+    });
+    this._map.on("dragend", () => container.classList.remove("dragging"));
     this._resize = new ResizeObserver(() => this._map?.invalidateSize());
     this._resize.observe(root.getElementById("map"));
   }
@@ -349,6 +368,7 @@ class NwsAlertMapCard extends HTMLElement {
 
   _hover(latlng) {
     const hits = this._at(latlng);
+    this._map.getContainer().classList.toggle("pick", hits.length > 0);
     const popupOpen = this._popupLayer && this._map.hasLayer(this._popupLayer);
     if (!hits.length || popupOpen) return this._tooltip.remove();
     const html = hits
