@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "25"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "26"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -113,12 +113,18 @@ function zoneGeometry(url) {
 function reveal(content, block) {
   const scroller = content.parentNode;
   if (!scroller) return;
+  content.style.paddingBottom = "";
   const view = scroller.getBoundingClientRect();
   const box = block.getBoundingClientRect();
   const above = box.top - view.top;
   const below = box.bottom - view.bottom;
   if (above < 0) scroller.scrollTop += above;
-  else if (below > 0) scroller.scrollTop += Math.min(below, above);
+  else if (below > 1) { // a fraction of a pixel is rounding, not overflow
+    const over = above - Math.min(below, above); // what would still show above the block
+    // A sliver of the line before looks like a stray mark: leave room at the end to scroll it right off.
+    if (over > 0 && over < 40) content.style.paddingBottom = `${over}px`;
+    scroller.scrollTop += over < 40 ? above : below;
+  }
 }
 
 // Forecast icons: Material Design Icons 7.4.47 by Pictogrammers, Apache 2.0 (https://pictogrammers.com/docs/general/license/)
