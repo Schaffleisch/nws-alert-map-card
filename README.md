@@ -44,6 +44,8 @@ height: 500
 
 ## Reading the map
 
+- **Faint fill:** the alert is not in effect yet.
+- **Halo:** a warning issued, extended or enlarged in the last 30 minutes that you haven't opened. It pulses for a minute, and clicking it clears it.
 - **Solid outline:** a polygon NWS drew for that alert.
 - **Dashed outline:** the alert has no polygon, so the card draws the whole forecast or county zones it names. That covers most watches and advisories, and some warnings too. The style shows where the shape came from, not how serious the alert is.
 - **Red status bar:** an update failed or a shape could not be loaded. Do not treat the map as current.

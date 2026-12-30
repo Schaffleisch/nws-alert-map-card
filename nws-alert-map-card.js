@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "23"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "24"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -39,6 +39,23 @@ const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc
 const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
 // Filters for the background tiles only; alert shapes are drawn on a separate layer.
 const BASEMAPS = { color: "none", gray: "grayscale(1)", dark: "grayscale(1) invert(1) brightness(0.85)" };
+
+// A pulsing halo marks a warning that is news: issued, extended or enlarged in the last half hour, and not
+// yet opened in this browser.
+const FRESH_MS = 30 * 60000;
+const PULSE_MS = 60000; // counted from when it can be seen, then it holds steady
+const SEEABLE_PX = 40; // smaller than this on screen is a speck: keep pulsing
+const SEEN_KEY = "nws-alert-map-seen";
+function readSeen() {
+  try {
+    const list = JSON.parse(localStorage.getItem(SEEN_KEY));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return []; // storage blocked
+  }
+}
+// UPG is left out: it marks the alert being replaced, and its replacement arrives as NEW.
+const isNews = (p) => (p.parameters?.VTEC || []).some((v) => /^\/.\.(NEW|EXT|EXA|EXB)\./.test(v));
 
 const CLICK_WAIT_MS = 300; // raise this for slower double-clickers
 const zoneCache = new Map(); // zone URL -> promise of geometry
@@ -387,6 +404,12 @@ class NwsAlertMapCard extends HTMLElement {
         #map.pick { cursor:default; }
         #map.dragging { cursor:grabbing; }
         .leaflet-tile-pane { filter:${BASEMAPS[this._config.basemap] || "none"}; }
+        /* White on the dark map, dark on the light ones. */
+        path.halo { stroke:#111; filter:drop-shadow(0 0 4px #000); }
+        #map.dark path.halo { stroke:#fff; filter:drop-shadow(0 0 4px #fff); }
+        path.halo.pulse { animation:halo 1.6s ease-in-out infinite; }
+        @keyframes halo { 50% { stroke-opacity:0.15; } }
+        @media (prefers-reduced-motion: reduce) { path.halo.pulse { animation:none; } }
         #status { padding:6px 12px; font-size:13px; }
         #status.error { background:#b00020; color:#fff; }
         .leaflet-tooltip, .leaflet-popup-content { color:#111; font-size:13px; }
@@ -419,6 +442,13 @@ class NwsAlertMapCard extends HTMLElement {
       referrerPolicy: "origin", // HA sends no referrer by default and OSM rejects that
       attribution: "&copy; OpenStreetMap contributors",
     }).addTo(this._map);
+    if (this._config.basemap === "dark") this._map.getContainer().classList.add("dark");
+    this._map.createPane("halo").style.zIndex = 390; // under every alert shape, so a halo never covers one
+    this._haloRenderer = L.svg({ pane: "halo" });
+    this._halos = L.layerGroup().addTo(this._map);
+    this._haloOf = new Map(); // alert id -> its halo on the map
+    this._firstShown ??= new Map(); // alert id -> when its halo could first be seen
+    this._map.on("moveend", () => this._startClocks());
     this._shapes = L.layerGroup().addTo(this._map);
     L.circleMarker(home, { radius: 6, color: "#000", fillColor: "#fff", fillOpacity: 1, interactive: false }).addTo(this._map);
     this._tooltip = L.tooltip({ direction: "auto", offset: [12, 0] }); // opens toward the middle of the map
@@ -495,21 +525,83 @@ class NwsAlertMapCard extends HTMLElement {
 
   _draw() {
     this._shapes.clearLayers();
+    this._halos.clearLayers();
+    this._haloOf.clear();
+    const seen = readSeen();
     for (const a of this._alerts) {
       if (!a.geometry) continue;
       const color = colorFor(a.p);
+      const later = Date.parse(a.p.onset || a.p.effective) > Date.now(); // not in effect yet: draw it quieter
       this._L
         .geoJSON(a.geometry, {
           interactive: false,
-          style: { color, weight: a.fromZones ? 1 : 3, dashArray: a.fromZones ? "4" : null, fillOpacity: a.fromZones ? 0.15 : 0.3 },
+          style: {
+            color, weight: a.fromZones ? 1 : 3, dashArray: a.fromZones ? "4" : null,
+            opacity: later ? 0.6 : 1, fillOpacity: later ? 0.05 : a.fromZones ? 0.15 : 0.3,
+          },
         })
         .addTo(this._shapes);
+      if (a.p.event.endsWith("Warning") && isNews(a.p) && Date.now() - Date.parse(a.p.sent) < FRESH_MS && !seen.includes(a.p.id)) {
+        this._addHalo(a);
+      }
     }
     const bounds = this._L.geoJSON(this._alerts.filter((a) => a.geometry).map((a) => a.geometry)).getBounds();
     const fit = String(this._config.fit) === "true"; // accept true or "true"
     if (fit && !this._fitted && bounds.isValid()) {
       this._map.fitBounds(bounds);
       this._fitted = true;
+    }
+    this._startClocks();
+  }
+
+  _addHalo(a) {
+    const left = PULSE_MS - (Date.now() - (this._firstShown.get(a.p.id) ?? Date.now()));
+    const where = { renderer: this._haloRenderer, pane: "halo" };
+    const halo = this._L
+      .geoJSON(a.geometry, {
+        ...where,
+        interactive: false,
+        style: { ...where, className: left > 0 ? "halo pulse" : "halo", weight: 9, fill: false },
+      })
+      .addTo(this._halos);
+    if (this._firstShown.has(a.p.id) && left > 0) this._settle(halo, left);
+    this._haloOf.set(a.p.id, halo);
+  }
+
+  _settle(halo, after) {
+    const still = (layer) => {
+      if (layer.eachLayer) layer.eachLayer(still); // zone shapes come as groups
+      else layer.getElement?.()?.classList.remove("pulse");
+    };
+    setTimeout(() => still(halo), after);
+  }
+
+  // Start the minute for each halo that is now on screen and big enough to notice.
+  _startClocks() {
+    if (document.hidden) return;
+    for (const [id, halo] of this._haloOf) {
+      if (this._firstShown.has(id)) continue;
+      const box = halo.getBounds();
+      if (!box.isValid() || !this._map.getBounds().intersects(box)) continue;
+      const size = this._map.latLngToContainerPoint(box.getNorthEast()).subtract(this._map.latLngToContainerPoint(box.getSouthWest()));
+      if (Math.max(Math.abs(size.x), Math.abs(size.y)) < SEEABLE_PX) continue;
+      this._firstShown.set(id, Date.now());
+      this._settle(halo, PULSE_MS);
+    }
+  }
+
+  // Opening an alert is seeing it. An extension arrives under a new id, so it is news again.
+  _markSeen(list) {
+    const ids = list.map((a) => a.p.id).filter((id) => this._haloOf.has(id));
+    if (!ids.length) return;
+    for (const id of ids) {
+      this._halos.removeLayer(this._haloOf.get(id));
+      this._haloOf.delete(id);
+    }
+    try {
+      localStorage.setItem(SEEN_KEY, JSON.stringify([...readSeen(), ...ids].slice(-200)));
+    } catch {
+      /* not remembered */
     }
   }
 
@@ -548,6 +640,7 @@ class NwsAlertMapCard extends HTMLElement {
   _popup(latlng) {
     const hits = this._at(latlng);
     this._tooltip.remove();
+    this._markSeen(hits);
     const html = hits
       .map((a) => {
         const p = a.p;
