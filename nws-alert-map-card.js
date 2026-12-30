@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "26"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "27"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -82,6 +82,20 @@ function span(p) {
   const start = p.onset || p.effective;
   const from = Date.parse(start) > Date.now() ? `from ${when(start)} ` : "";
   return `${from}until ${when(p.ends || p.expires)}`;
+}
+
+// NWS repeats a name when zones share it, such as the California and Nevada halves of the Tahoe
+// area. Show it once, naming the states if the copies are in different ones. The codes are listed
+// in the same order as the names.
+function areaNames(p) {
+  const names = String(p.areaDesc ?? "").split("; ");
+  const codes = p.geocode?.UGC ?? [];
+  const states = new Map(); // name -> the states of its copies
+  names.forEach((name, i) => {
+    if (!states.has(name)) states.set(name, new Set());
+    if (codes.length === names.length) states.get(name).add(codes[i].slice(0, 2));
+  });
+  return [...states].map(([name, s]) => (s.size > 1 ? `${name} (${[...s].sort().join(", ")})` : name)).join("; ");
 }
 
 // NWS hard-wraps its text. Keep blank lines and bullets, join everything else.
@@ -674,7 +688,7 @@ class NwsAlertMapCard extends HTMLElement {
         return `<div class="alert" style="border-color:${colorFor(p)}">
           <b>${esc(p.event)}</b> (${esc(p.severity)})<br>
           ${esc(when(p.onset || p.effective))} to ${esc(when(p.ends || p.expires))}<br>
-          ${esc(p.headline)}<br><i>${esc(p.areaDesc)}</i>
+          ${esc(p.headline)}<br><i>${esc(areaNames(p))}</i>
           <details name="alert-text"><summary>Full text</summary>
           <pre>${esc(unwrap(p.description))}</pre><pre>${esc(unwrap(p.instruction))}</pre></details></div>`;
       })
