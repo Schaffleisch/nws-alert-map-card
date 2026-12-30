@@ -1,6 +1,6 @@
 # NWS Alert Map card
 
-A Home Assistant dashboard card that draws every active National Weather Service alert on a map. Hover to list the alerts covering a spot, click or tap for the full text.
+A Home Assistant dashboard card that draws every active National Weather Service alert on a map. Hover to list the alerts covering a spot, click or tap anywhere for the full text and the local forecast.
 
 ![Alert areas over California with two watches listed for one spot](images/screenshot.jpg)
 
@@ -50,7 +50,7 @@ height: 500
 
 ## What it contacts
 
-Your browser connects directly to `api.weather.gov` (alerts and zone shapes), `unpkg.com` (the Leaflet map library) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none.
+Your browser connects directly to `api.weather.gov` (alerts, zone shapes, and the forecast for a spot you click), `unpkg.com` (the Leaflet map library) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none.
 
 ## Don't rely on this alone
 

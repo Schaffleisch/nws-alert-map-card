@@ -1,6 +1,6 @@
 /*
  * nws-alert-map-card: active NWS alerts drawn on a map, for Home Assistant.
- * Hover lists every alert under the pointer; click or tap opens the full text.
+ * Hover lists every alert under the pointer; click or tap anywhere for their full text and the forecast.
  * Data comes straight from api.weather.gov, so no integration is required.
  *
  * type: custom:nws-alert-map-card
@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "18"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "19"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -90,6 +90,17 @@ function zoneGeometry(url) {
     zoneCache.set(url, request);
   }
   return zoneCache.get(url);
+}
+
+// Forecast lookups, kept briefly so clicking around the same place doesn't ask NWS again.
+const recent = new Map(); // URL -> { at, request }
+function getProperties(url, keepMs) {
+  const hit = recent.get(url);
+  if (hit && Date.now() - hit.at < keepMs) return hit.request;
+  const request = getJson(url).then((body) => body.properties);
+  request.catch(() => recent.delete(url));
+  recent.set(url, { at: Date.now(), request });
+  return request;
 }
 
 async function pool(items, size, task) {
@@ -262,6 +273,9 @@ class NwsAlertMapCard extends HTMLElement {
         .leaflet-tooltip { white-space:normal; width:max-content; max-width:280px; }
         .alert { border-left:6px solid; padding-left:8px; margin:6px 0; }
         .alert pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
+        .forecast { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
+        .forecast div { margin-top:4px; }
+        .dim { color:#555; }
       </style>
       <ha-card><div id="map"></div><div id="status">Loading alerts…</div></ha-card>`;
 
@@ -409,7 +423,6 @@ class NwsAlertMapCard extends HTMLElement {
 
   _popup(latlng) {
     const hits = this._at(latlng);
-    if (!hits.length) return;
     this._tooltip.remove();
     const html = hits
       .map((a) => {
@@ -424,8 +437,8 @@ class NwsAlertMapCard extends HTMLElement {
       .join("");
     // Pass an element, not a string: update() would rebuild a string and close the section again.
     const content = document.createElement("div");
-    content.innerHTML = html;
-    const popup = this._L.popup({ maxWidth: 340, maxHeight: Math.max(200, this._map.getSize().y - 100) })
+    content.innerHTML = `${html || "<div>No alerts drawn at this spot.</div>"}<div class="forecast">Loading forecast…</div>`;
+    const popup = this._L.popup({ minWidth: 220, maxWidth: 340, maxHeight: Math.max(200, this._map.getSize().y - 100) })
       .setLatLng(latlng)
       .setContent(content)
       .openOn(this._map);
@@ -443,6 +456,33 @@ class NwsAlertMapCard extends HTMLElement {
     this._map.on("zoomend", refit);
     popup.once("remove", () => this._map.off("zoomend", refit));
     this._popupLayer = popup;
+    this._forecast(latlng, content.querySelector(".forecast"), popup, refit);
+  }
+
+  // The next few NWS forecast periods for the clicked spot, added under any alerts.
+  async _forecast(latlng, box, popup, refit) {
+    const { lat, lng } = latlng.wrap();
+    let html;
+    try {
+      const point = await getProperties(`https://api.weather.gov/points/${+lat.toFixed(4)},${+lng.toFixed(4)}`, 3600000);
+      const metric = this._hass.config.unit_system?.temperature === "°C";
+      const { periods } = await getProperties(point.forecast + (metric ? "?units=si" : ""), 900000);
+      const near = point.relativeLocation?.properties;
+      html = `<b>Forecast${near ? ` near ${esc(near.city)}, ${esc(near.state)}` : ""}</b>` + periods
+        .slice(0, 4)
+        .map((p) => {
+          const rain = p.probabilityOfPrecipitation?.value;
+          return `<div><b>${esc(p.name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}<br>
+            ${esc(p.shortForecast)}<br><span class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</span></div>`;
+        })
+        .join("");
+    } catch (err) {
+      console.warn("forecast failed:", err);
+      html = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close and click again to retry.";
+    }
+    if (!this._map?.hasLayer(popup)) return; // closed while this was loading
+    box.innerHTML = html;
+    refit();
   }
 }
 
