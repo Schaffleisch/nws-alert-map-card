@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "19"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "20"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -273,7 +273,7 @@ class NwsAlertMapCard extends HTMLElement {
         .leaflet-tooltip { white-space:normal; width:max-content; max-width:280px; }
         .alert { border-left:6px solid; padding-left:8px; margin:6px 0; }
         .alert pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
-        .forecast { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
+        .outlook { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
         .forecast div { margin-top:4px; }
         .dim { color:#555; }
       </style>
@@ -431,13 +431,15 @@ class NwsAlertMapCard extends HTMLElement {
           <b>${esc(p.event)}</b> (${esc(p.severity)})<br>
           ${esc(when(p.onset || p.effective))} to ${esc(when(p.ends || p.expires))}<br>
           ${esc(p.headline)}<br><i>${esc(p.areaDesc)}</i>
-          <details${hits.length === 1 ? " open" : ""}><summary>Full text</summary>
+          <details name="alert-text"><summary>Full text</summary>
           <pre>${esc(unwrap(p.description))}</pre><pre>${esc(unwrap(p.instruction))}</pre></details></div>`;
       })
       .join("");
     // Pass an element, not a string: update() would rebuild a string and close the section again.
     const content = document.createElement("div");
-    content.innerHTML = `${html || "<div>No alerts drawn at this spot.</div>"}<div class="forecast">Loading forecast…</div>`;
+    // Same name as the alert texts, so opening one closes the others.
+    content.innerHTML = `${html || "<div>No alerts drawn at this spot.</div>"}
+      <details class="outlook" name="alert-text"><summary>Outlook</summary><div class="forecast"></div></details>`;
     const popup = this._L.popup({ minWidth: 220, maxWidth: 340, maxHeight: Math.max(200, this._map.getSize().y - 100) })
       .setLatLng(latlng)
       .setContent(content)
@@ -452,15 +454,28 @@ class NwsAlertMapCard extends HTMLElement {
       popup.update();
       scroller.scrollTop = top;
     };
-    content.addEventListener("toggle", refit, true); // "toggle" does not bubble
+    content.addEventListener("toggle", (e) => {
+      refit();
+      if (!e.target.open) return;
+      // Closing a long text above can carry the newly opened one off the top, so bring it back.
+      const scroller = content.parentNode;
+      const above = scroller.getBoundingClientRect().top - (e.target.closest(".alert") || e.target).getBoundingClientRect().top;
+      if (above > 0) scroller.scrollTop -= above;
+    }, true); // "toggle" does not bubble
     this._map.on("zoomend", refit);
     popup.once("remove", () => this._map.off("zoomend", refit));
     this._popupLayer = popup;
-    this._forecast(latlng, content.querySelector(".forecast"), popup, refit);
+    const outlook = content.querySelector(".outlook");
+    outlook.addEventListener("toggle", () => {
+      if (outlook.open) this._forecast(latlng, outlook.querySelector(".forecast"), popup, refit);
+    });
   }
 
-  // The next few NWS forecast periods for the clicked spot, added under any alerts.
+  // The next few NWS forecast periods for the clicked spot, fetched when Outlook is opened.
   async _forecast(latlng, box, popup, refit) {
+    if (box.dataset.done || box.dataset.busy) return;
+    box.dataset.busy = "yes";
+    box.textContent = "Loading…";
     const { lat, lng } = latlng.wrap();
     let html;
     try {
@@ -476,10 +491,12 @@ class NwsAlertMapCard extends HTMLElement {
             ${esc(p.shortForecast)}<br><span class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</span></div>`;
         })
         .join("");
+      box.dataset.done = "yes";
     } catch (err) {
       console.warn("forecast failed:", err);
-      html = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close and click again to retry.";
+      html = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close Outlook and open it to retry.";
     }
+    delete box.dataset.busy;
     if (!this._map?.hasLayer(popup)) return; // closed while this was loading
     box.innerHTML = html;
     refit();
