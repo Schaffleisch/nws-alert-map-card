@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "27"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "28"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -686,10 +686,10 @@ class NwsAlertMapCard extends HTMLElement {
       .map((a) => {
         const p = a.p;
         return `<div class="alert" style="border-color:${colorFor(p)}">
-          <b>${esc(p.event)}</b> (${esc(p.severity)})<br>
-          ${esc(when(p.onset || p.effective))} to ${esc(when(p.ends || p.expires))}<br>
-          ${esc(p.headline)}<br><i>${esc(areaNames(p))}</i>
+          <b>${esc(p.event)}</b>${p.severity && p.severity !== "Unknown" ? ` (${esc(p.severity)})` : ""}<br>
+          ${esc(when(p.onset || p.effective))} to ${esc(when(p.ends || p.expires))}
           <details name="alert-text"><summary>Full text</summary>
+          <pre>${esc(p.headline)}</pre><pre>${esc(areaNames(p))}</pre>
           <pre>${esc(unwrap(p.description))}</pre><pre>${esc(unwrap(p.instruction))}</pre></details></div>`;
       })
       .join("");
