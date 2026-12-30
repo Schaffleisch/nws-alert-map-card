@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "22"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "23"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -79,7 +79,7 @@ function isDead(p) {
 
 async function getJson(url) {
   const res = await fetch(url, { headers: { Accept: "application/geo+json" } });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
   return res.json();
 }
 
@@ -132,6 +132,11 @@ const WX_TINT = {
   partlyNight: "radial-gradient(circle at 62% 30%, #4a5aa8 0 28%, #7d88a6 28%)",
 };
 // The NWS names its pictures in the address, such as land/night/tsra_hi,20/rain,40. Higher rank wins a split period.
+function skyFrom(words, night) {
+  if (/partly|mostly (sunny|cloudy)/i.test(words)) return night ? "partlyNight" : "partly";
+  if (/cloudy|overcast/i.test(words)) return "cloudy";
+  return night ? "night" : "sunny";
+}
 function wxName(period) {
   const [, time, rest] = /\/(day|night)\/([^?]+)/.exec(period.icon || "") || [];
   if (!rest) return null;
@@ -150,8 +155,7 @@ function wxName(period) {
       code.startsWith("rain") ? [5, "rain"] :
       code.startsWith("wind") ? [4, "windy"] :
       /fog|haze|smoke|dust/.test(code) ? [3, "fog"] :
-      code === "cold" ? [2, "frost"] :
-      code === "hot" ? [2, "sunny"] :
+      code === "cold" || code === "hot" ? [2, skyFrom(said, night)] : // names the temperature, not the sky
       code === "ovc" ? [2, "cloudy"] :
       code === "sct" || code === "bkn" ? [2, night ? "partlyNight" : "partly"] :
       code === "skc" || code === "few" ? [2, night ? "night" : "sunny"] : null;
@@ -179,12 +183,41 @@ function wxIcon(period) {
   }
   return `<span class="wx" aria-hidden="true" style="${style}"></span>`; // the words beside it say the same
 }
+// NWS now and then sits on a request for many seconds and then fails it, while the same request sent
+// again answers at once. So send a second one if the first is slow or breaks, and take whichever answers.
+const SECOND_TRY_MS = 3000;
+function askTwice(url) {
+  return new Promise((resolve, reject) => {
+    let sent = 0;
+    let waiting = 0;
+    let timer;
+    const send = () => {
+      clearTimeout(timer);
+      sent++;
+      waiting++;
+      getJson(url).then((body) => {
+        clearTimeout(timer);
+        resolve(body);
+      }, (err) => {
+        waiting--;
+        const broke = !err.status || err.status >= 500; // a 404 is an answer: asking again won't change it
+        if (broke && sent < 2) return send();
+        if (broke && waiting) return; // the other one may still come through
+        clearTimeout(timer);
+        reject(err);
+      });
+    };
+    send();
+    timer = setTimeout(send, SECOND_TRY_MS);
+  });
+}
+
 // Forecast lookups, kept briefly so clicking around the same place doesn't ask NWS again.
 const recent = new Map(); // URL -> { at, request }
 function getProperties(url, keepMs) {
   const hit = recent.get(url);
   if (hit && Date.now() - hit.at < keepMs) return hit.request;
-  const request = getJson(url).then((body) => body.properties);
+  const request = askTwice(url).then((body) => body.properties);
   request.catch(() => recent.delete(url));
   recent.set(url, { at: Date.now(), request });
   return request;
