@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "21"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "22"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -444,7 +444,9 @@ class NwsAlertMapCard extends HTMLElement {
       <div class="outlook"><div class="alert" style="border-color:#0aa2c0"><b>Outlook</b><br>
         <span class="dim where">NWS forecast for this spot</span>
         <details name="alert-text"><summary>Forecast</summary><div class="forecast"></div></details></div></div>`;
-    const popup = this._L.popup({ minWidth: 220, maxWidth: 340, maxHeight: Math.max(200, this._map.getSize().y - 100) })
+    // One width whatever is open, so only the height changes; a narrow card is limited by its own size.
+    const width = Math.min(320, this._map.getSize().x - 60);
+    const popup = this._L.popup({ minWidth: width, maxWidth: width, maxHeight: Math.max(200, this._map.getSize().y - 100) })
       .setLatLng(latlng)
       .setContent(content)
       .openOn(this._map);
