@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "24"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "25"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -182,7 +182,15 @@ function wxName(period) {
   });
   return best && best[1];
 }
-function wxIcon(period) {
+// Lighter shades for the dark basemap's dark pop-ups.
+const WX_CLOUD_DARK = "#c3cae4";
+const WX_TINT_DARK = {
+  sunny: "#ffc21a", night: "#ffe9a8", cloudy: WX_CLOUD_DARK, fog: "#a9b1cc", frost: "#9fe3ff", windy: "#8fe3d0",
+  rain: "#4fb3ff", snow: "#9fe3ff", mix: "#4fb3ff", storm: "#ffd21a", tornado: WX_CLOUD_DARK, hurricane: "#8fe3d0",
+  partly: "radial-gradient(circle at 36% 34%, #ffc21a 0 30%, #c3cae4 30%)",
+  partlyNight: "radial-gradient(circle at 62% 30%, #ffe9a8 0 28%, #c3cae4 28%)",
+};
+function wxIcon(period, dark) {
   const name = wxName(period);
   if (!name) return "";
   const picture = (paths) => `url('data:image/svg+xml,${encodeURIComponent(
@@ -191,12 +199,12 @@ function wxIcon(period) {
   let style;
   if (at === undefined) {
     const url = picture(`<path d="${WX_PATHS[name]}"/>`);
-    style = `background:${WX_TINT[name]};-webkit-mask-image:${url};mask-image:${url}`;
+    style = `background:${(dark ? WX_TINT_DARK : WX_TINT)[name]};-webkit-mask-image:${url};mask-image:${url}`;
   } else {
     // Two colors: draw the pieces themselves instead of cutting a mask out of one color.
     const parts = WX_PATHS[name].split(/(?=M)/);
     const [cloud] = parts.splice(at, 1);
-    style = `background:${picture(`<path fill="${WX_CLOUD}" d="${cloud}"/><path fill="${WX_TINT[name]}" d="${parts.join("")}"/>`)} center / 32px no-repeat`;
+    style = `background:${picture(`<path fill="${dark ? WX_CLOUD_DARK : WX_CLOUD}" d="${cloud}"/><path fill="${(dark ? WX_TINT_DARK : WX_TINT)[name]}" d="${parts.join("")}"/>`)} center / 32px no-repeat`;
   }
   return `<span class="wx" aria-hidden="true" style="${style}"></span>`; // the words beside it say the same
 }
@@ -423,6 +431,19 @@ class NwsAlertMapCard extends HTMLElement {
         .period { display:flex; gap:8px; align-items:flex-start; border-top:1px solid #ddd; padding:4px 0; }
         .period .wx { flex:none; display:block; width:40px; height:40px; margin-top:2px; -webkit-mask-position:center; mask-position:center;
           -webkit-mask-size:32px; mask-size:32px; -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat; }
+        /* The dark basemap is a theme: its pop-ups and controls go dark with it. */
+        #map.dark { background:#070a16; }
+        #map.dark :is(.leaflet-popup-content-wrapper, .leaflet-popup-tip, .leaflet-tooltip) { background:#222853; color:#e6e8f5; border:1px solid #6f78cc; }
+        #map.dark .leaflet-tooltip::before { border-top-color:#6f78cc; }
+        #map.dark .leaflet-popup-content { color:#e6e8f5; color-scheme:dark; }
+        #map.dark .dim { color:#aab0d4; }
+        #map.dark .leaflet-popup-content :is(summary, a) { color:#22e0f0; }
+        #map.dark :is(.outlook, .period) { border-top-color:#3d4478; }
+        #map.dark .forecast button { background:#101328; border-color:#3d4478; color:#22e0f0; }
+        #map.dark .forecast button[aria-pressed="true"] { background:#22e0f0; border-color:#22e0f0; color:#070a16; }
+        #map.dark .leaflet-bar a { background:#101328; color:#22e0f0; border-color:#2b2550; }
+        #map.dark .leaflet-control-attribution { background:rgba(16,19,40,.92); color:#aab0d4; }
+        #map.dark .leaflet-control-attribution a { color:#22e0f0; }
       </style>
       <ha-card><div id="map"></div><div id="status">Loading alerts…</div></ha-card>`;
 
@@ -745,7 +766,7 @@ class NwsAlertMapCard extends HTMLElement {
     const hour = Number(p.startTime.slice(11, 13));
     const day = new Date(`${p.startTime.slice(0, 10)}T12:00`).toLocaleDateString([], { weekday: "short" });
     const name = hourly ? `${day} ${hour % 12 || 12} ${hour < 12 ? "AM" : "PM"}` : p.name;
-    return `<div class="period">${wxIcon(p)}<div><b>${esc(name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}
+    return `<div class="period">${wxIcon(p, this._config.basemap === "dark")}<div><b>${esc(name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}
       <div class="dim">${esc(p.shortForecast)}</div><div class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</div></div></div>`;
   }
 }

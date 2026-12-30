@@ -38,7 +38,7 @@ height: 500
 | `fit` | `false` | The map stays centered on home. `true` zooms to fit all alerts instead. |
 | `zoom` | `7` | Starting zoom level. |
 | `latitude`, `longitude` | your Home Assistant location | Home point. |
-| `basemap` | `color` | `color`, `gray` or `dark`. Alert colors are not affected. |
+| `basemap` | `color` | `color`, `gray` or `dark`. `dark` also darkens the pop-ups and map controls. Alert colors are not affected. |
 | `height` | `450` | Pixels, or `full` to fill a Panel view. |
 | `refresh` | `120` | Seconds between updates (minimum 30). |
 
