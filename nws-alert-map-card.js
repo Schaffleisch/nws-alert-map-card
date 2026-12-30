@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "20"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "21"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -274,8 +274,10 @@ class NwsAlertMapCard extends HTMLElement {
         .alert { border-left:6px solid; padding-left:8px; margin:6px 0; }
         .alert pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
         .outlook { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
-        .forecast div { margin-top:4px; }
         .dim { color:#555; }
+        .forecast button { font:inherit; cursor:pointer; margin:6px 6px 4px 0; padding:3px 10px; border:1px solid #bbb; border-radius:4px; background:#fff; }
+        .forecast button[aria-pressed="true"] { background:#111; border-color:#111; color:#fff; }
+        .period { border-top:1px solid #ddd; padding:4px 0; }
       </style>
       <ha-card><div id="map"></div><div id="status">Loading alerts…</div></ha-card>`;
 
@@ -439,7 +441,9 @@ class NwsAlertMapCard extends HTMLElement {
     const content = document.createElement("div");
     // Same name as the alert texts, so opening one closes the others.
     content.innerHTML = `${html || "<div>No alerts drawn at this spot.</div>"}
-      <details class="outlook" name="alert-text"><summary>Outlook</summary><div class="forecast"></div></details>`;
+      <div class="outlook"><div class="alert" style="border-color:#0aa2c0"><b>Outlook</b><br>
+        <span class="dim where">NWS forecast for this spot</span>
+        <details name="alert-text"><summary>Forecast</summary><div class="forecast"></div></details></div></div>`;
     const popup = this._L.popup({ minWidth: 220, maxWidth: 340, maxHeight: Math.max(200, this._map.getSize().y - 100) })
       .setLatLng(latlng)
       .setContent(content)
@@ -465,41 +469,63 @@ class NwsAlertMapCard extends HTMLElement {
     this._map.on("zoomend", refit);
     popup.once("remove", () => this._map.off("zoomend", refit));
     this._popupLayer = popup;
-    const outlook = content.querySelector(".outlook");
+    const outlook = content.querySelector(".outlook details");
     outlook.addEventListener("toggle", () => {
-      if (outlook.open) this._forecast(latlng, outlook.querySelector(".forecast"), popup, refit);
+      if (outlook.open) this._forecast(latlng, content.querySelector(".outlook"), popup, refit);
     });
   }
 
-  // The next few NWS forecast periods for the clicked spot, fetched when Outlook is opened.
-  async _forecast(latlng, box, popup, refit) {
+  // The NWS forecast for the clicked spot, daily or hourly, fetched when it is opened.
+  async _forecast(latlng, block, popup, refit) {
+    const box = block.querySelector(".forecast");
     if (box.dataset.done || box.dataset.busy) return;
     box.dataset.busy = "yes";
     box.textContent = "Loading…";
     const { lat, lng } = latlng.wrap();
-    let html;
     try {
       const point = await getProperties(`https://api.weather.gov/points/${+lat.toFixed(4)},${+lng.toFixed(4)}`, 3600000);
-      const metric = this._hass.config.unit_system?.temperature === "°C";
-      const { periods } = await getProperties(point.forecast + (metric ? "?units=si" : ""), 900000);
       const near = point.relativeLocation?.properties;
-      html = `<b>Forecast${near ? ` near ${esc(near.city)}, ${esc(near.state)}` : ""}</b>` + periods
-        .slice(0, 4)
-        .map((p) => {
-          const rain = p.probabilityOfPrecipitation?.value;
-          return `<div><b>${esc(p.name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}<br>
-            ${esc(p.shortForecast)}<br><span class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</span></div>`;
-        })
-        .join("");
+      if (near) block.querySelector(".where").textContent = `near ${near.city}, ${near.state}`;
+      box.innerHTML = '<button type="button">Daily</button><button type="button">Hourly</button><div></div>';
       box.dataset.done = "yes";
+      const list = box.querySelector("div");
+      const buttons = [...box.querySelectorAll("button")];
+      const metric = this._hass.config.unit_system?.temperature === "°C";
+      let wanted = "";
+      const show = async (label) => {
+        wanted = label;
+        buttons.forEach((button) => button.setAttribute("aria-pressed", button.textContent === label));
+        list.textContent = "Loading…";
+        const hourly = label === "Hourly";
+        try {
+          const url = hourly ? point.forecastHourly : point.forecast;
+          const { periods } = await getProperties(url + (metric ? "?units=si" : ""), 900000);
+          if (wanted !== label) return; // switched while this was loading
+          list.innerHTML = periods.slice(0, hourly ? 24 : 8).map((p) => this._period(p, hourly)).join("");
+        } catch (err) {
+          console.warn("forecast failed:", err);
+          if (wanted === label) list.textContent = "Could not load the forecast. Try again.";
+        }
+        if (this._map?.hasLayer(popup)) refit();
+      };
+      buttons.forEach((button) => button.addEventListener("click", () => show(button.textContent)));
+      show("Daily");
     } catch (err) {
       console.warn("forecast failed:", err);
-      html = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close Outlook and open it to retry.";
+      box.textContent = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close and open it to retry.";
     }
     delete box.dataset.busy;
-    if (!this._map?.hasLayer(popup)) return; // closed while this was loading
-    box.innerHTML = html;
-    refit();
+    if (this._map?.hasLayer(popup)) refit();
+  }
+
+  _period(p, hourly) {
+    const rain = p.probabilityOfPrecipitation?.value;
+    // Hourly times are read straight from the stamp, so they show the forecast point's clock.
+    const hour = Number(p.startTime.slice(11, 13));
+    const day = new Date(`${p.startTime.slice(0, 10)}T12:00`).toLocaleDateString([], { weekday: "short" });
+    const name = hourly ? `${day} ${hour % 12 || 12} ${hour < 12 ? "AM" : "PM"}` : p.name;
+    return `<div class="period"><b>${esc(name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}
+      <div class="dim">${esc(p.shortForecast)}</div><div class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</div></div>`;
   }
 }
 
