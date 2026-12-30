@@ -6,6 +6,8 @@ A Home Assistant dashboard card that draws every active National Weather Service
 
 It reads `api.weather.gov` directly, so it needs no integration, account or API key. It covers the United States and its territories.
 
+It updates itself: new, changed and expired alerts appear and disappear without reloading the page, showing only the current version of each.
+
 **Unofficial, and not for life-safety decisions.** Provided as is, with no support promised. MIT license. The forecast icons are from [Material Design Icons](https://pictogrammers.com/library/mdi/) by Pictogrammers, Apache 2.0.
 
 ## Install
