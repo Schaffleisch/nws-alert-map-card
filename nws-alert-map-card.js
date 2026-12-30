@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "31"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "32"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -24,6 +24,7 @@ const EVENT_COLORS = {
   "Flash Flood Warning": "#8b0000",
   "Flood Warning": "#00ff00",
   "Flood Watch": "#2e8b57",
+  "Flood Advisory": "#00ff7f",
   "Winter Storm Warning": "#ff69b4",
   "Winter Storm Watch": "#4682b4",
   "Winter Weather Advisory": "#7b68ee",
@@ -69,6 +70,8 @@ const CLICK_WAIT_MS = 300; // raise this for slower double-clickers
 const zoneCache = new Map(); // zone URL -> promise of geometry
 
 const colorFor = (p) => EVENT_COLORS[p.event] || SEVERITY_COLORS[p.severity] || "#757575";
+// Drawn lighter: NWS spring green is close to the Flood Warning lime, and the warning should stand out.
+const QUIET = new Set(["Flood Advisory"]);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 // The clock where the alert is (NWS stamps each time with its UTC offset), plus the viewer's when it differs.
 function when(s) {
@@ -710,8 +713,8 @@ class NwsAlertMapCard extends HTMLElement {
         .geoJSON(a.geometry, {
           interactive: false,
           style: {
-            color, weight: a.fromZones ? 1 : 3, dashArray: a.fromZones ? "4" : null,
-            opacity: later ? 0.6 : 1, fillOpacity: later ? 0.05 : a.fromZones ? 0.15 : 0.3,
+            color, weight: a.fromZones ? 1 : QUIET.has(a.p.event) ? 1.5 : 3, dashArray: a.fromZones ? "4" : null,
+            opacity: later ? 0.6 : 1, fillOpacity: later ? 0.05 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
           },
         })
         .addTo(this._shapes);
