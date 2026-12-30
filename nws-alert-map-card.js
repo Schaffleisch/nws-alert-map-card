@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "30"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "31"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -52,6 +52,8 @@ const FRESH_MS = 30 * 60000;
 const PULSE_MS = 60000; // counted from when it can be seen, then it holds steady
 const SEEABLE_PX = 40; // smaller than this on screen is a speck: keep pulsing
 const SEEN_KEY = "nws-alert-map-seen";
+const VIEW_KEY = "nws-alert-map-view";
+const HOME_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" style="vertical-align:middle" aria-hidden="true"><path d="M12 3 2 12h3v8h5v-6h4v6h5v-8h3z"/></svg>`;
 function readSeen() {
   try {
     const list = JSON.parse(localStorage.getItem(SEEN_KEY));
@@ -342,6 +344,7 @@ const EDITOR_FIELDS = [
   },
   { name: "height", default: 450, selector: { text: {} }, label: "Map height", helper: 'Pixels, or "full" for a Panel view.' },
   { name: "refresh", default: 120, selector: number(30, 3600), label: "Refresh every (seconds)" },
+  { name: "return_home", selector: number(1, 1440), label: "Return home after (minutes)", helper: "Empty: the map stays where you leave it." },
 ];
 
 class NwsAlertMapCard extends HTMLElement {
@@ -386,6 +389,7 @@ class NwsAlertMapCard extends HTMLElement {
     this._timer = null;
     clearTimeout(this._click);
     this._resize?.disconnect();
+    clearTimeout(this._homing);
     this._map?.remove();
     this._map = null;
     this._popupLayer = null;
@@ -401,12 +405,18 @@ class NwsAlertMapCard extends HTMLElement {
   }
 
   connectedCallback() {
+    // Back on screen: go home if the time allowed ran out while away, or carry on counting.
+    if (this._map && this._away) {
+      if (this._savedView()) this._homeClock();
+      else this._goHome();
+    }
     this._start();
   }
 
   disconnectedCallback() {
     clearInterval(this._timer);
     this._timer = null;
+    clearTimeout(this._homing); // a discarded card must not forget the view its successor is using
   }
 
   getCardSize() {
@@ -416,6 +426,63 @@ class NwsAlertMapCard extends HTMLElement {
   _home() {
     const c = this._config;
     return [c.latitude ?? this._hass.config.latitude, c.longitude ?? this._hass.config.longitude];
+  }
+
+  // Where you moved the map is kept in this browser, so a rebuilt card (Home Assistant can make a new
+  // one after a spell in the background) comes back where you left it. Changing the card's home
+  // settings starts over.
+  _viewKey() {
+    const c = this._config;
+    return `${VIEW_KEY} ${this._home().join(",")} ${c.zoom} ${c.area} ${c.fit}`;
+  }
+
+  _savedView() {
+    try {
+      const view = JSON.parse(localStorage.getItem(this._viewKey()));
+      const limit = Number(this._config.return_home) * 60000;
+      if (view && !(limit > 0 && Date.now() - view.at >= limit)) return view;
+    } catch {
+      /* storage blocked */
+    }
+    return null;
+  }
+
+  // Only after you have used the map: the card's own zooming and resizing is not a choice of yours.
+  _keepView() {
+    if (!this._touched || !this.isConnected || !this._map.getContainer().offsetWidth) return;
+    const { lat, lng } = this._map.getCenter();
+    this._away = true;
+    this._at = Date.now();
+    try {
+      localStorage.setItem(this._viewKey(), JSON.stringify({ lat, lng, zoom: this._map.getZoom(), at: this._at }));
+    } catch {
+      /* not remembered */
+    }
+    this._homeClock();
+  }
+
+  _homeClock() {
+    clearTimeout(this._homing);
+    const limit = Number(this._config.return_home) * 60000;
+    if (limit > 0) this._homing = setTimeout(() => this._goHome(), Math.max(0, this._at + limit - Date.now()));
+  }
+
+  _goHome() {
+    clearTimeout(this._homing);
+    this._touched = this._away = false;
+    try {
+      localStorage.removeItem(this._viewKey());
+    } catch {
+      /* nothing was kept */
+    }
+    this._map.closePopup();
+    const bounds = String(this._config.fit) === "true" ? this._alertBounds() : null;
+    if (bounds?.isValid()) this._map.fitBounds(bounds, { animate: false });
+    else this._map.setView(this._home(), this._config.zoom, { animate: false });
+  }
+
+  _alertBounds() {
+    return this._L.geoJSON(this._alerts.filter((a) => a.geometry).map((a) => a.geometry)).getBounds();
   }
 
   // The state the home point is in, from its county code (OKC109 is in OK). Empty where NWS has none.
@@ -506,6 +573,39 @@ class NwsAlertMapCard extends HTMLElement {
 
     const home = this._home();
     this._map = L.map(root.getElementById("map")).setView(home, this._config.zoom);
+    this._touched = this._away = false;
+    const saved = this._savedView();
+    if (saved) {
+      this._map.setView([saved.lat, saved.lng], saved.zoom, { animate: false });
+      this._away = this._fitted = true; // your view wins over fitting to the alerts
+      this._at = saved.at;
+      this._homeClock();
+    }
+    for (const type of ["pointerdown", "wheel", "keydown"]) {
+      const used = () => {
+        this._touched = true;
+        if (this._away) this._keepView(); // reading counts as much as moving: restart the clock
+      };
+      this._map.getContainer().addEventListener(type, used, { capture: true, passive: true });
+    }
+    this._map.on("moveend", () => this._keepView());
+    const HomeButton = L.Control.extend({
+      options: { position: "topleft" },
+      onAdd: () => {
+        const bar = L.DomUtil.create("div", "leaflet-bar");
+        const button = L.DomUtil.create("a", "", bar);
+        Object.assign(button, { href: "#", title: "Home", innerHTML: HOME_ICON });
+        button.setAttribute("role", "button");
+        button.setAttribute("aria-label", "Home");
+        L.DomEvent.disableClickPropagation(bar);
+        L.DomEvent.on(button, "click", (e) => {
+          L.DomEvent.preventDefault(e);
+          this._goHome();
+        });
+        return bar;
+      },
+    });
+    new HomeButton().addTo(this._map);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 18,
       referrerPolicy: "origin", // HA sends no referrer by default and OSM rejects that
@@ -619,7 +719,7 @@ class NwsAlertMapCard extends HTMLElement {
         this._addHalo(a);
       }
     }
-    const bounds = this._L.geoJSON(this._alerts.filter((a) => a.geometry).map((a) => a.geometry)).getBounds();
+    const bounds = this._alertBounds();
     const fit = String(this._config.fit) === "true"; // accept true or "true"
     if (fit && !this._fitted && bounds.isValid()) {
       this._map.fitBounds(bounds);

@@ -43,6 +43,9 @@ height: 500
 | `basemap` | `color` | `color`, `gray` or `dark`. `dark` also darkens the pop-ups and map controls. Alert colors are not affected. |
 | `height` | `450` | Pixels, or `full` to fill a Panel view. |
 | `refresh` | `120` | Seconds between updates (minimum 30). |
+| `return_home` | none | Minutes without a touch before a moved map goes back home. Without it the map stays where you leave it. |
+
+The map remembers where you moved it, even if the dashboard reloads. The house button under the zoom buttons takes it home.
 
 ## Reading the map
 
