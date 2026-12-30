@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "29"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "30"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -34,9 +34,15 @@ const EVENT_COLORS = {
   "Dense Fog Advisory": "#708090",
   "Red Flag Warning": "#ff1493",
   "Heat Advisory": "#ff7f50",
+  "Avalanche Warning": "#1e90ff",
+  "Avalanche Watch": "#f4a460",
+  "Avalanche Advisory": "#cd853f",
+  "Hydrologic Outlook": "#90ee90",
 };
 const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc400", Minor: "#2979ff", Unknown: "#757575" };
 const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
+// NWS gives avalanche alerts no severity. A Warning is urgent, so it goes just above the severe ones.
+const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : RANK[p.severity] || 0);
 // Filters for the background tiles only; alert shapes are drawn on a separate layer.
 const BASEMAPS = { color: "none", gray: "grayscale(1)", dark: "grayscale(1) invert(1) brightness(0.85)" };
 
@@ -573,7 +579,7 @@ class NwsAlertMapCard extends HTMLElement {
       if (generation !== this._generation) return; // the settings changed while this was loading
 
       // Draw zone shapes first and the most severe polygons last (on top).
-      alerts.sort((a, b) => b.fromZones - a.fromZones || (RANK[a.p.severity] || 0) - (RANK[b.p.severity] || 0));
+      alerts.sort((a, b) => b.fromZones - a.fromZones || rankOf(a.p) - rankOf(b.p));
       this._alerts = alerts;
       this._draw();
 
