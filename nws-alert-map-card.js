@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "28"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "29"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -82,6 +82,30 @@ function span(p) {
   const start = p.onset || p.effective;
   const from = Date.parse(start) > Date.now() ? `from ${when(start)} ` : "";
   return `${from}until ${when(p.ends || p.expires)}`;
+}
+
+// Every polygon of a shape, whether it is one outline or a collection of zones.
+const polygonsOf = (g) =>
+  g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : (g.geometries ?? []).flatMap(polygonsOf);
+
+// A halo glows outside its alert's area only: stroke every outline, then rub out the inside, which
+// also removes the lines between zones.
+function haloRenderer(L, pane, color) {
+  const renderer = L.canvas({ pane });
+  renderer._fillStroke = (ctx) => {
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = ctx.shadowColor = color();
+    ctx.shadowBlur = L.Browser.retina ? 16 : 8;
+    ctx.stroke();
+    ctx.shadowColor = "transparent";
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "#000";
+    ctx.fill("nonzero");
+    ctx.restore();
+  };
+  return renderer;
 }
 
 // NWS repeats a name when zones share it, such as the California and Nevada halves of the Tahoe
@@ -433,11 +457,9 @@ class NwsAlertMapCard extends HTMLElement {
         #map.dragging { cursor:grabbing; }
         .leaflet-tile-pane { filter:${BASEMAPS[this._config.basemap] || "none"}; }
         /* White on the dark map, dark on the light ones. */
-        path.halo { stroke:#111; filter:drop-shadow(0 0 4px #000); }
-        #map.dark path.halo { stroke:#fff; filter:drop-shadow(0 0 4px #fff); }
-        path.halo.pulse { animation:halo 1.6s ease-in-out infinite; }
-        @keyframes halo { 50% { stroke-opacity:0.15; } }
-        @media (prefers-reduced-motion: reduce) { path.halo.pulse { animation:none; } }
+        .leaflet-haloPulse-pane { animation:halo 1.6s ease-in-out infinite; }
+        @keyframes halo { 50% { opacity:0.15; } }
+        @media (prefers-reduced-motion: reduce) { .leaflet-haloPulse-pane { animation:none; } }
         #status { padding:6px 12px; font-size:13px; }
         #status.error { background:#b00020; color:#fff; }
         .leaflet-tooltip, .leaflet-popup-content { color:#111; font-size:13px; }
@@ -484,8 +506,13 @@ class NwsAlertMapCard extends HTMLElement {
       attribution: "&copy; OpenStreetMap contributors",
     }).addTo(this._map);
     if (this._config.basemap === "dark") this._map.getContainer().classList.add("dark");
-    this._map.createPane("halo").style.zIndex = 390; // under every alert shape, so a halo never covers one
-    this._haloRenderer = L.svg({ pane: "halo" });
+    // Under every alert shape, so a halo never covers one. The pulsing ones share a layer that fades.
+    const glow = () => (this._config.basemap === "dark" ? "#fff" : "#111");
+    this._haloRenderers = {};
+    for (const pane of ["halo", "haloPulse"]) {
+      this._map.createPane(pane).style.zIndex = 390;
+      this._haloRenderers[pane] = haloRenderer(L, pane, glow);
+    }
     this._halos = L.layerGroup().addTo(this._map);
     this._haloOf = new Map(); // alert id -> its halo on the map
     this._firstShown ??= new Map(); // alert id -> when its halo could first be seen
@@ -597,24 +624,26 @@ class NwsAlertMapCard extends HTMLElement {
 
   _addHalo(a) {
     const left = PULSE_MS - (Date.now() - (this._firstShown.get(a.p.id) ?? Date.now()));
-    const where = { renderer: this._haloRenderer, pane: "halo" };
-    const halo = this._L
-      .geoJSON(a.geometry, {
-        ...where,
-        interactive: false,
-        style: { ...where, className: left > 0 ? "halo pulse" : "halo", weight: 9, fill: false },
-      })
-      .addTo(this._halos);
+    const pane = left > 0 ? "haloPulse" : "halo";
+    const halo = this._L.polygon(this._L.GeoJSON.coordsToLatLngs(polygonsOf(a.geometry), 2), {
+      pane,
+      renderer: this._haloRenderers[pane],
+      interactive: false,
+      weight: 30, // only sets how far around the shape Leaflet redraws: room for the glow
+    }).addTo(this._halos);
     if (this._firstShown.has(a.p.id) && left > 0) this._settle(halo, left);
     this._haloOf.set(a.p.id, halo);
   }
 
+  // Stop the pulse: move the halo to the layer that holds still.
   _settle(halo, after) {
-    const still = (layer) => {
-      if (layer.eachLayer) layer.eachLayer(still); // zone shapes come as groups
-      else layer.getElement?.()?.classList.remove("pulse");
-    };
-    setTimeout(() => still(halo), after);
+    const halos = this._halos;
+    setTimeout(() => {
+      if (!halos.hasLayer(halo)) return; // redrawn or opened since
+      halos.removeLayer(halo);
+      Object.assign(halo.options, { pane: "halo", renderer: this._haloRenderers.halo });
+      halos.addLayer(halo);
+    }, after);
   }
 
   // Start the minute for each halo that is now on screen and big enough to notice.
