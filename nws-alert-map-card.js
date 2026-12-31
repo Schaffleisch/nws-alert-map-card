@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "35"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "36"; // shown in the status line, to tell which file the browser loaded
 /*
 Leaflet 1.9.4 (https://leafletjs.com) is included below under this license.
 
