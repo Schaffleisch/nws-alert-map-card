@@ -1,0 +1,946 @@
+/*
+ * nws-alert-map-card: active NWS alerts drawn on a map, for Home Assistant.
+ * Hover lists every alert under the pointer; click or tap anywhere for their full text and the forecast.
+ * Data comes straight from api.weather.gov, so no integration is required.
+ *
+ * type: custom:nws-alert-map-card
+ * area: OK,KS,TX      # optional: states to show alerts for. Omit for the state the home point is in.
+ * latitude: 35.22     # optional: defaults to the Home Assistant location
+ * longitude: -97.44   # optional
+ * zoom: 7             # optional: initial zoom (not used with fit: true)
+ * fit: true           # optional: true zooms out to fit all alerts instead of staying centered on home
+ * basemap: gray       # optional: color (default), gray or dark. Alert colors are not affected.
+ * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
+ * refresh: 120        # optional, seconds (minimum 30)
+ */
+const VERSION = "34"; // shown in the status line, to tell which file the browser loaded
+/* @leaflet */
+
+const EVENT_COLORS = {
+  "Tornado Warning": "#ff0000",
+  "Tornado Watch": "#ffff00",
+  "Severe Thunderstorm Warning": "#ffa500",
+  "Severe Thunderstorm Watch": "#db7093",
+  "Flash Flood Warning": "#8b0000",
+  "Flood Warning": "#00ff00",
+  "Flood Watch": "#2e8b57",
+  "Flood Advisory": "#00ff7f",
+  "Winter Storm Warning": "#ff69b4",
+  "Winter Storm Watch": "#4682b4",
+  "Winter Weather Advisory": "#7b68ee",
+  "Blizzard Warning": "#ff4500",
+  "Ice Storm Warning": "#8b008b",
+  "Wind Advisory": "#d2b48c",
+  "High Wind Warning": "#daa520",
+  "Dense Fog Advisory": "#708090",
+  "Red Flag Warning": "#ff1493",
+  "Heat Advisory": "#ff7f50",
+  "Avalanche Warning": "#1e90ff",
+  "Avalanche Watch": "#f4a460",
+  "Avalanche Advisory": "#cd853f",
+  "Hydrologic Outlook": "#90ee90",
+};
+const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc400", Minor: "#2979ff", Unknown: "#757575" };
+const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
+// NWS gives avalanche alerts no severity. A Warning is urgent, so it goes just above the severe ones.
+const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : RANK[p.severity] || 0);
+// Filters for the background tiles only; alert shapes are drawn on a separate layer.
+const BASEMAPS = { color: "none", gray: "grayscale(1)", dark: "grayscale(1) invert(1) brightness(0.85)" };
+
+// A pulsing halo marks a warning that is news: issued, extended or enlarged in the last half hour, and not
+// yet opened in this browser.
+const FRESH_MS = 30 * 60000;
+const PULSE_MS = 60000; // counted from when it can be seen, then it holds steady
+const SEEABLE_PX = 40; // smaller than this on screen is a speck: keep pulsing
+const SEEN_KEY = "nws-alert-map-seen";
+const VIEW_KEY = "nws-alert-map-view";
+const HOME_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" style="vertical-align:middle" aria-hidden="true"><path d="M12 3 2 12h3v8h5v-6h4v6h5v-8h3z"/></svg>`;
+function readSeen() {
+  try {
+    const list = JSON.parse(localStorage.getItem(SEEN_KEY));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return []; // storage blocked
+  }
+}
+// UPG is left out: it marks the alert being replaced, and its replacement arrives as NEW.
+const isNews = (p) => (p.parameters?.VTEC || []).some((v) => /^\/.\.(NEW|EXT|EXA|EXB)\./.test(v));
+
+const CLICK_WAIT_MS = 300; // raise this for slower double-clickers
+const zoneCache = new Map(); // zone URL -> promise of geometry
+
+const colorFor = (p) => EVENT_COLORS[p.event] || SEVERITY_COLORS[p.severity] || "#757575";
+// Drawn lighter: NWS spring green is close to the Flood Warning lime, and the warning should stand out.
+const QUIET = new Set(["Flood Advisory"]);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+// The clock where the alert is (NWS stamps each time with its UTC offset), plus the viewer's when it differs.
+function when(s) {
+  if (!s) return "unknown";
+  const at = new Date(s);
+  const clock = { hour: "numeric", minute: "2-digit" };
+  const mine = at.toLocaleString([], { weekday: "short", ...clock });
+  const m = /([+-])(\d\d):(\d\d)$/.exec(s);
+  const offset = m ? (m[1] === "-" ? -1 : 1) * (m[2] * 60 + Number(m[3])) : 0;
+  // No US area is on UTC, so a zero offset says nothing about local time.
+  if (!offset || offset === -at.getTimezoneOffset()) return mine;
+  const there = new Date(at.getTime() + offset * 60000);
+  const theirs = there.toLocaleString([], { weekday: "short", ...clock, timeZone: "UTC" });
+  return `${theirs} (${there.getUTCDay() === at.getDay() ? at.toLocaleTimeString([], clock) : mine} your time)`;
+}
+
+// Name the start only when it is still ahead, so tomorrow's watch doesn't read as in effect now.
+function span(p) {
+  const start = p.onset || p.effective;
+  const from = Date.parse(start) > Date.now() ? `from ${when(start)} ` : "";
+  return `${from}until ${when(p.ends || p.expires)}`;
+}
+
+// Every polygon of a shape, whether it is one outline or a collection of zones.
+const polygonsOf = (g) =>
+  g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : (g.geometries ?? []).flatMap(polygonsOf);
+
+// A halo glows outside its alert's area only: stroke every outline, then rub out the inside, which
+// also removes the lines between zones.
+function haloRenderer(L, pane) {
+  const renderer = L.canvas({ pane });
+  renderer._fillStroke = (ctx, layer) => {
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 12; // wider and softer than the outline, in the alert's own color
+    ctx.strokeStyle = ctx.shadowColor = layer.options.haloColor;
+    ctx.shadowBlur = L.Browser.retina ? 20 : 10;
+    ctx.stroke();
+    ctx.shadowColor = "transparent";
+    // A thin dark edge round the colored band, so that pale colors such as lime still stand out.
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = "rgba(0,0,0,.75)";
+    ctx.stroke();
+    ctx.lineWidth = 12;
+    ctx.strokeStyle = layer.options.haloColor;
+    ctx.stroke();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "#000";
+    ctx.fill("nonzero");
+    ctx.restore();
+  };
+  return renderer;
+}
+
+// NWS repeats a name when zones share it, such as the California and Nevada halves of the Tahoe
+// area. Show it once, naming the states if the copies are in different ones. The codes are listed
+// in the same order as the names.
+function areaNames(p) {
+  const names = String(p.areaDesc ?? "").split("; ");
+  const codes = p.geocode?.UGC ?? [];
+  const states = new Map(); // name -> the states of its copies
+  names.forEach((name, i) => {
+    if (!states.has(name)) states.set(name, new Set());
+    if (codes.length === names.length) states.get(name).add(codes[i].slice(0, 2));
+  });
+  return [...states].map(([name, s]) => (s.size > 1 ? `${name} (${[...s].sort().join(", ")})` : name)).join("; ");
+}
+
+// NWS hard-wraps its text. Keep blank lines and bullets, join everything else.
+const unwrap = (s) => String(s ?? "").replace(/(?<!\n)\n(?![\n*.-])/g, " ");
+
+// The "active" feed still carries notices that an alert was cancelled or replaced (e.g. a watch
+// upgraded to a warning). Hide one only if it is marked past AND every VTEC action is CAN or UPG.
+function isDead(p) {
+  const vtec = p.parameters?.VTEC || [];
+  return p.urgency === "Past" && vtec.length > 0 && vtec.every((v) => /^\/.\.(CAN|UPG)\./.test(v));
+}
+
+async function getJson(url) {
+  const res = await fetch(url, { headers: { Accept: "application/geo+json" } });
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+  return res.json();
+}
+
+function zoneGeometry(url) {
+  if (!zoneCache.has(url)) {
+    const request = getJson(url).then((z) => z.geometry);
+    request.catch(() => zoneCache.delete(url)); // retry on the next refresh
+    zoneCache.set(url, request);
+  }
+  return zoneCache.get(url);
+}
+
+// Scroll a tall pop-up so what was just opened is in view: all of it if it fits, otherwise from its top.
+function reveal(content, block) {
+  const scroller = content.parentNode;
+  if (!scroller) return;
+  content.style.paddingBottom = "";
+  const view = scroller.getBoundingClientRect();
+  const box = block.getBoundingClientRect();
+  const above = box.top - view.top;
+  const below = box.bottom - view.bottom;
+  if (above < 0) scroller.scrollTop += above;
+  else if (below > 1) { // a fraction of a pixel is rounding, not overflow
+    const over = above - Math.min(below, above); // what would still show above the block
+    // A sliver of the line before looks like a stray mark: leave room at the end to scroll it right off.
+    if (over > 0 && over < 40) content.style.paddingBottom = `${over}px`;
+    scroller.scrollTop += over < 40 ? above : below;
+  }
+}
+
+// Forecast icons: Material Design Icons 7.4.47 by Pictogrammers, Apache 2.0 (https://pictogrammers.com/docs/general/license/)
+const WX_PATHS = {
+  sunny: "M12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9M12,2L14.39,5.42C13.65,5.15 12.84,5 12,5C11.16,5 10.35,5.15 9.61,5.42L12,2M3.34,7L7.5,6.65C6.9,7.16 6.36,7.78 5.94,8.5C5.5,9.24 5.25,10 5.11,10.79L3.34,7M3.36,17L5.12,13.23C5.26,14 5.53,14.78 5.95,15.5C6.37,16.24 6.91,16.86 7.5,17.37L3.36,17M20.65,7L18.88,10.79C18.74,10 18.47,9.23 18.05,8.5C17.63,7.78 17.1,7.15 16.5,6.64L20.65,7M20.64,17L16.5,17.36C17.09,16.85 17.62,16.22 18.04,15.5C18.46,14.77 18.73,14 18.87,13.21L20.64,17M12,22L9.59,18.56C10.33,18.83 11.14,19 12,19C12.82,19 13.63,18.83 14.37,18.56L12,22Z",
+  night: "M17.75,4.09L15.22,6.03L16.13,9.09L13.5,7.28L10.87,9.09L11.78,6.03L9.25,4.09L12.44,4L13.5,1L14.56,4L17.75,4.09M21.25,11L19.61,12.25L20.2,14.23L18.5,13.06L16.8,14.23L17.39,12.25L15.75,11L17.81,10.95L18.5,9L19.19,10.95L21.25,11M18.97,15.95C19.8,15.87 20.69,17.05 20.16,17.8C19.84,18.25 19.5,18.67 19.08,19.07C15.17,23 8.84,23 4.94,19.07C1.03,15.17 1.03,8.83 4.94,4.93C5.34,4.53 5.76,4.17 6.21,3.85C6.96,3.32 8.14,4.21 8.06,5.04C7.79,7.9 8.75,10.87 10.95,13.06C13.14,15.26 16.1,16.22 18.97,15.95M17.33,17.97C14.5,17.81 11.7,16.64 9.53,14.5C7.36,12.31 6.2,9.5 6.04,6.68C3.23,9.82 3.34,14.64 6.35,17.66C9.37,20.67 14.19,20.78 17.33,17.97Z",
+  partly: "M12.74,5.47C15.1,6.5 16.35,9.03 15.92,11.46C17.19,12.56 18,14.19 18,16V16.17C18.31,16.06 18.65,16 19,16A3,3 0 0,1 22,19A3,3 0 0,1 19,22H6A4,4 0 0,1 2,18A4,4 0 0,1 6,14H6.27C5,12.45 4.6,10.24 5.5,8.26C6.72,5.5 9.97,4.24 12.74,5.47M11.93,7.3C10.16,6.5 8.09,7.31 7.31,9.07C6.85,10.09 6.93,11.22 7.41,12.13C8.5,10.83 10.16,10 12,10C12.7,10 13.38,10.12 14,10.34C13.94,9.06 13.18,7.86 11.93,7.3M13.55,3.64C13,3.4 12.45,3.23 11.88,3.12L14.37,1.82L15.27,4.71C14.76,4.29 14.19,3.93 13.55,3.64M6.09,4.44C5.6,4.79 5.17,5.19 4.8,5.63L4.91,2.82L7.87,3.5C7.25,3.71 6.65,4.03 6.09,4.44M18,9.71C17.91,9.12 17.78,8.55 17.59,8L19.97,9.5L17.92,11.73C18.03,11.08 18.05,10.4 18,9.71M3.04,11.3C3.11,11.9 3.24,12.47 3.43,13L1.06,11.5L3.1,9.28C3,9.93 2.97,10.61 3.04,11.3M19,18H16V16A4,4 0 0,0 12,12A4,4 0 0,0 8,16H6A2,2 0 0,0 4,18A2,2 0 0,0 6,20H19A1,1 0 0,0 20,19A1,1 0 0,0 19,18Z",
+  partlyNight: "M22,10.28C21.74,10.3 21.5,10.31 21.26,10.31C19.32,10.31 17.39,9.57 15.91,8.09C14.25,6.44 13.5,4.19 13.72,2C13.77,1.53 13.22,1 12.71,1C12.57,1 12.44,1.04 12.32,1.12C12,1.36 11.66,1.64 11.36,1.94C9.05,4.24 8.55,7.66 9.84,10.46C8.31,11.11 7.13,12.43 6.69,14.06L6,14A4,4 0 0,0 2,18A4,4 0 0,0 6,22H19A3,3 0 0,0 22,19A3,3 0 0,0 19,16C18.42,16 17.88,16.16 17.42,16.45L17.5,15.5C17.5,15.28 17.5,15.05 17.46,14.83C19.14,14.67 20.77,13.94 22.06,12.64C22.38,12.34 22.64,12 22.88,11.68C23.27,11.13 22.65,10.28 22.04,10.28M19,18A1,1 0 0,1 20,19A1,1 0 0,1 19,20H6A2,2 0 0,1 4,18A2,2 0 0,1 6,16H8.5V15.5C8.5,13.94 9.53,12.64 10.94,12.18C11.1,12.13 11.26,12.09 11.43,12.06C11.61,12.03 11.8,12 12,12C12.23,12 12.45,12.03 12.66,12.07C12.73,12.08 12.8,12.1 12.87,12.13C13,12.16 13.15,12.2 13.28,12.25C13.36,12.28 13.44,12.32 13.5,12.36C13.63,12.41 13.74,12.47 13.84,12.54C13.92,12.59 14,12.64 14.07,12.7C14.17,12.77 14.25,12.84 14.34,12.92C14.41,13 14.5,13.05 14.55,13.12C14.63,13.2 14.69,13.29 14.76,13.37C14.82,13.45 14.89,13.53 14.94,13.62C15,13.71 15.04,13.8 15.09,13.9C15.14,14 15.2,14.08 15.24,14.18C15.41,14.59 15.5,15.03 15.5,15.5V18M16.83,12.86C15.9,11.16 14.08,10 12,10H11.87C11.41,9.19 11.14,8.26 11.14,7.29C11.14,6.31 11.39,5.37 11.86,4.55C12.21,6.41 13.12,8.14 14.5,9.5C15.86,10.88 17.58,11.79 19.45,12.14C18.66,12.6 17.76,12.84 16.83,12.86Z",
+  cloudy: "M6,19A5,5 0 0,1 1,14A5,5 0 0,1 6,9C7,6.65 9.3,5 12,5C15.43,5 18.24,7.66 18.5,11.03L19,11A4,4 0 0,1 23,15A4,4 0 0,1 19,19H6M19,13H17V12A5,5 0 0,0 12,7C9.5,7 7.45,8.82 7.06,11.19C6.73,11.07 6.37,11 6,11A3,3 0 0,0 3,14A3,3 0 0,0 6,17H19A2,2 0 0,0 21,15A2,2 0 0,0 19,13Z",
+  fog: "M3,15H13A1,1 0 0,1 14,16A1,1 0 0,1 13,17H3A1,1 0 0,1 2,16A1,1 0 0,1 3,15M16,15H21A1,1 0 0,1 22,16A1,1 0 0,1 21,17H16A1,1 0 0,1 15,16A1,1 0 0,1 16,15M1,12A5,5 0 0,1 6,7C7,4.65 9.3,3 12,3C15.43,3 18.24,5.66 18.5,9.03L19,9C21.19,9 22.97,10.76 23,13H21A2,2 0 0,0 19,11H17V10A5,5 0 0,0 12,5C9.5,5 7.45,6.82 7.06,9.19C6.73,9.07 6.37,9 6,9A3,3 0 0,0 3,12C3,12.35 3.06,12.69 3.17,13H1.1L1,12M3,19H5A1,1 0 0,1 6,20A1,1 0 0,1 5,21H3A1,1 0 0,1 2,20A1,1 0 0,1 3,19M8,19H21A1,1 0 0,1 22,20A1,1 0 0,1 21,21H8A1,1 0 0,1 7,20A1,1 0 0,1 8,19Z",
+  windy: "M4,10A1,1 0 0,1 3,9A1,1 0 0,1 4,8H12A2,2 0 0,0 14,6A2,2 0 0,0 12,4C11.45,4 10.95,4.22 10.59,4.59C10.2,5 9.56,5 9.17,4.59C8.78,4.2 8.78,3.56 9.17,3.17C9.9,2.45 10.9,2 12,2A4,4 0 0,1 16,6A4,4 0 0,1 12,10H4M19,12A1,1 0 0,0 20,11A1,1 0 0,0 19,10C18.72,10 18.47,10.11 18.29,10.29C17.9,10.68 17.27,10.68 16.88,10.29C16.5,9.9 16.5,9.27 16.88,8.88C17.42,8.34 18.17,8 19,8A3,3 0 0,1 22,11A3,3 0 0,1 19,14H5A1,1 0 0,1 4,13A1,1 0 0,1 5,12H19M18,18H4A1,1 0 0,1 3,17A1,1 0 0,1 4,16H18A3,3 0 0,1 21,19A3,3 0 0,1 18,22C17.17,22 16.42,21.66 15.88,21.12C15.5,20.73 15.5,20.1 15.88,19.71C16.27,19.32 16.9,19.32 17.29,19.71C17.47,19.89 17.72,20 18,20A1,1 0 0,0 19,19A1,1 0 0,0 18,18Z",
+  rain: "M6,14.03A1,1 0 0,1 7,15.03C7,15.58 6.55,16.03 6,16.03C3.24,16.03 1,13.79 1,11.03C1,8.27 3.24,6.03 6,6.03C7,3.68 9.3,2.03 12,2.03C15.43,2.03 18.24,4.69 18.5,8.06L19,8.03A4,4 0 0,1 23,12.03C23,14.23 21.21,16.03 19,16.03H18C17.45,16.03 17,15.58 17,15.03C17,14.47 17.45,14.03 18,14.03H19A2,2 0 0,0 21,12.03A2,2 0 0,0 19,10.03H17V9.03C17,6.27 14.76,4.03 12,4.03C9.5,4.03 7.45,5.84 7.06,8.21C6.73,8.09 6.37,8.03 6,8.03A3,3 0 0,0 3,11.03A3,3 0 0,0 6,14.03M12,14.15C12.18,14.39 12.37,14.66 12.56,14.94C13,15.56 14,17.03 14,18C14,19.11 13.1,20 12,20A2,2 0 0,1 10,18C10,17.03 11,15.56 11.44,14.94C11.63,14.66 11.82,14.4 12,14.15M12,11.03L11.5,11.59C11.5,11.59 10.65,12.55 9.79,13.81C8.93,15.06 8,16.56 8,18A4,4 0 0,0 12,22A4,4 0 0,0 16,18C16,16.56 15.07,15.06 14.21,13.81C13.35,12.55 12.5,11.59 12.5,11.59",
+  snow: "M6,14A1,1 0 0,1 7,15A1,1 0 0,1 6,16A5,5 0 0,1 1,11A5,5 0 0,1 6,6C7,3.65 9.3,2 12,2C15.43,2 18.24,4.66 18.5,8.03L19,8A4,4 0 0,1 23,12A4,4 0 0,1 19,16H18A1,1 0 0,1 17,15A1,1 0 0,1 18,14H19A2,2 0 0,0 21,12A2,2 0 0,0 19,10H17V9A5,5 0 0,0 12,4C9.5,4 7.45,5.82 7.06,8.19C6.73,8.07 6.37,8 6,8A3,3 0 0,0 3,11A3,3 0 0,0 6,14M7.88,18.07L10.07,17.5L8.46,15.88C8.07,15.5 8.07,14.86 8.46,14.46C8.85,14.07 9.5,14.07 9.88,14.46L11.5,16.07L12.07,13.88C12.21,13.34 12.76,13.03 13.29,13.17C13.83,13.31 14.14,13.86 14,14.4L13.41,16.59L15.6,16C16.14,15.86 16.69,16.17 16.83,16.71C16.97,17.24 16.66,17.79 16.12,17.93L13.93,18.5L15.54,20.12C15.93,20.5 15.93,21.15 15.54,21.54C15.15,21.93 14.5,21.93 14.12,21.54L12.5,19.93L11.93,22.12C11.79,22.66 11.24,22.97 10.71,22.83C10.17,22.69 9.86,22.14 10,21.6L10.59,19.41L8.4,20C7.86,20.14 7.31,19.83 7.17,19.29C7.03,18.76 7.34,18.21 7.88,18.07Z",
+  mix: "M18.5,18.67C18.5,19.96 17.5,21 16.25,21C15,21 14,19.96 14,18.67C14,17.12 16.25,14.5 16.25,14.5C16.25,14.5 18.5,17.12 18.5,18.67M4,17.36C3.86,16.82 4.18,16.25 4.73,16.11L7,15.5L5.33,13.86C4.93,13.46 4.93,12.81 5.33,12.4C5.73,12 6.4,12 6.79,12.4L8.45,14.05L9.04,11.8C9.18,11.24 9.75,10.92 10.29,11.07C10.85,11.21 11.17,11.78 11,12.33L10.42,14.58L12.67,14C13.22,13.83 13.79,14.15 13.93,14.71C14.08,15.25 13.76,15.82 13.2,15.96L10.95,16.55L12.6,18.21C13,18.6 13,19.27 12.6,19.67C12.2,20.07 11.54,20.07 11.15,19.67L9.5,18L8.89,20.27C8.75,20.83 8.18,21.14 7.64,21C7.08,20.86 6.77,20.29 6.91,19.74L7.5,17.5L5.26,18.09C4.71,18.23 4.14,17.92 4,17.36M1,11A5,5 0 0,1 6,6C7,3.65 9.3,2 12,2C15.43,2 18.24,4.66 18.5,8.03L19,8A4,4 0 0,1 23,12A4,4 0 0,1 19,16A1,1 0 0,1 18,15A1,1 0 0,1 19,14A2,2 0 0,0 21,12A2,2 0 0,0 19,10H17V9A5,5 0 0,0 12,4C9.5,4 7.45,5.82 7.06,8.19C6.73,8.07 6.37,8 6,8A3,3 0 0,0 3,11C3,11.85 3.35,12.61 3.91,13.16C4.27,13.55 4.26,14.16 3.88,14.54C3.5,14.93 2.85,14.93 2.47,14.54C1.56,13.63 1,12.38 1,11Z",
+  storm: "M4.5,13.59C5,13.87 5.14,14.5 4.87,14.96C4.59,15.44 4,15.6 3.5,15.33V15.33C2,14.47 1,12.85 1,11A5,5 0 0,1 6,6C7,3.65 9.3,2 12,2C15.43,2 18.24,4.66 18.5,8.03L19,8A4,4 0 0,1 23,12A4,4 0 0,1 19,16A1,1 0 0,1 18,15A1,1 0 0,1 19,14A2,2 0 0,0 21,12A2,2 0 0,0 19,10H17V9A5,5 0 0,0 12,4C9.5,4 7.45,5.82 7.06,8.19C6.73,8.07 6.37,8 6,8A3,3 0 0,0 3,11C3,12.11 3.6,13.08 4.5,13.6V13.59M9.5,11H12.5L10.5,15H12.5L8.75,22L9.5,17H7L9.5,11M17.5,18.67C17.5,19.96 16.5,21 15.25,21C14,21 13,19.96 13,18.67C13,17.12 15.25,14.5 15.25,14.5C15.25,14.5 17.5,17.12 17.5,18.67Z",
+  tornado: "M21,5H3A1,1 0 0,1 2,4A1,1 0 0,1 3,3H21A1,1 0 0,1 22,4A1,1 0 0,1 21,5M20,8A1,1 0 0,0 19,7H5A1,1 0 0,0 4,8A1,1 0 0,0 5,9H19A1,1 0 0,0 20,8M21,12A1,1 0 0,0 20,11H10A1,1 0 0,0 9,12A1,1 0 0,0 10,13H20A1,1 0 0,0 21,12M16,16A1,1 0 0,0 15,15H9A1,1 0 0,0 8,16A1,1 0 0,0 9,17H15A1,1 0 0,0 16,16M13,20A1,1 0 0,0 12,19H10A1,1 0 0,0 9,20A1,1 0 0,0 10,21H12A1,1 0 0,0 13,20Z",
+  hurricane: "M15,6.79C16.86,7.86 18,9.85 18,12C18,22 6,22 6,22C7.25,21.06 8.38,19.95 9.34,18.71C9.38,18.66 9.41,18.61 9.44,18.55C9.69,18.06 9.5,17.46 9,17.21C7.14,16.14 6,14.15 6,12C6,2 18,2 18,2C16.75,2.94 15.62,4.05 14.66,5.29C14.62,5.34 14.59,5.39 14.56,5.45C14.31,5.94 14.5,6.54 15,6.79M12,14A2,2 0 0,0 14,12A2,2 0 0,0 12,10A2,2 0 0,0 10,12A2,2 0 0,0 12,14Z",
+  frost: "M20.79,13.95L18.46,14.57L16.46,13.44V10.56L18.46,9.43L20.79,10.05L21.31,8.12L19.54,7.65L20,5.88L18.07,5.36L17.45,7.69L15.45,8.82L13,7.38V5.12L14.71,3.41L13.29,2L12,3.29L10.71,2L9.29,3.41L11,5.12V7.38L8.5,8.82L6.5,7.69L5.92,5.36L4,5.88L4.47,7.65L2.7,8.12L3.22,10.05L5.55,9.43L7.55,10.56V13.45L5.55,14.58L3.22,13.96L2.7,15.89L4.47,16.36L4,18.12L5.93,18.64L6.55,16.31L8.55,15.18L11,16.62V18.88L9.29,20.59L10.71,22L12,20.71L13.29,22L14.7,20.59L13,18.88V16.62L15.5,15.17L17.5,16.3L18.12,18.63L20,18.12L19.53,16.35L21.3,15.88L20.79,13.95M9.5,10.56L12,9.11L14.5,10.56V13.44L12,14.89L9.5,13.44V10.56Z",
+};
+// Tints, deep enough for the white pop-up. Where a cloud drops something, only what falls is colored.
+// The number is which piece of that outline is the cloud.
+const WX_CLOUD = "#7d88a6";
+const WX_UNDER_CLOUD = { rain: 0, snow: 0, storm: 0, mix: 2 };
+const WX_TINT = {
+  sunny: "#e58e00", night: "#4a5aa8", cloudy: WX_CLOUD, fog: "#8a8f9e", frost: "#1c93c9", windy: "#17877a",
+  rain: "#1673d1", snow: "#1c93c9", mix: "#1673d1", storm: "#d99000", tornado: WX_CLOUD, hurricane: "#17877a",
+  partly: "radial-gradient(circle at 36% 34%, #e58e00 0 30%, #7d88a6 30%)",
+  partlyNight: "radial-gradient(circle at 62% 30%, #4a5aa8 0 28%, #7d88a6 28%)",
+};
+// The NWS names its pictures in the address, such as land/night/tsra_hi,20/rain,40. Higher rank wins a split period.
+function skyFrom(words, night) {
+  if (/partly|mostly (sunny|cloudy)/i.test(words)) return night ? "partlyNight" : "partly";
+  if (/cloudy|overcast/i.test(words)) return "cloudy";
+  return night ? "night" : "sunny";
+}
+function wxName(period) {
+  const [, time, rest] = /\/(day|night)\/([^?]+)/.exec(period.icon || "") || [];
+  if (!rest) return null;
+  const night = time === "night";
+  const codes = rest.split("/").map((c) => c.split(",")[0]);
+  const words = (period.shortForecast || "").split(" then ");
+  let best = null;
+  codes.forEach((code, i) => {
+    const said = codes.length === words.length ? words[i] : period.shortForecast || "";
+    let found =
+      code === "tornado" ? [9, "tornado"] :
+      /^(hurricane|tropical)/.test(code) ? [9, "hurricane"] :
+      code.startsWith("tsra") ? [8, "storm"] :
+      /fzra|sleet|rain_snow/.test(code) ? [7, "mix"] :
+      /snow|blizzard/.test(code) ? [6, "snow"] :
+      code.startsWith("rain") ? [5, "rain"] :
+      code.startsWith("wind") ? [4, "windy"] :
+      /fog|haze|smoke|dust/.test(code) ? [3, "fog"] :
+      code === "cold" || code === "hot" ? [2, skyFrom(said, night)] : // names the temperature, not the sky
+      code === "ovc" ? [2, "cloudy"] :
+      code === "sct" || code === "bkn" ? [2, night ? "partlyNight" : "partly"] :
+      code === "skc" || code === "few" ? [2, night ? "night" : "sunny"] : null;
+    // The NWS shows frost with its fog picture; a snowflake says it better, and any sky picture outranks it.
+    if (code === "fog" && /frost|freeze/i.test(said) && !/fog/i.test(said)) found = [1, "frost"];
+    if (found && (!best || found[0] > best[0])) best = found;
+  });
+  return best && best[1];
+}
+// Lighter shades for the dark basemap's dark pop-ups.
+const WX_CLOUD_DARK = "#c3cae4";
+const WX_TINT_DARK = {
+  sunny: "#ffc21a", night: "#ffe9a8", cloudy: WX_CLOUD_DARK, fog: "#a9b1cc", frost: "#9fe3ff", windy: "#8fe3d0",
+  rain: "#4fb3ff", snow: "#9fe3ff", mix: "#4fb3ff", storm: "#ffd21a", tornado: WX_CLOUD_DARK, hurricane: "#8fe3d0",
+  partly: "radial-gradient(circle at 36% 34%, #ffc21a 0 30%, #c3cae4 30%)",
+  partlyNight: "radial-gradient(circle at 62% 30%, #ffe9a8 0 28%, #c3cae4 28%)",
+};
+function wxIcon(period, dark) {
+  const name = wxName(period);
+  if (!name) return "";
+  const picture = (paths) => `url('data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">${paths}</svg>`)}')`;
+  const at = WX_UNDER_CLOUD[name];
+  let style;
+  if (at === undefined) {
+    const url = picture(`<path d="${WX_PATHS[name]}"/>`);
+    style = `background:${(dark ? WX_TINT_DARK : WX_TINT)[name]};-webkit-mask-image:${url};mask-image:${url}`;
+  } else {
+    // Two colors: draw the pieces themselves instead of cutting a mask out of one color.
+    const parts = WX_PATHS[name].split(/(?=M)/);
+    const [cloud] = parts.splice(at, 1);
+    style = `background:${picture(`<path fill="${dark ? WX_CLOUD_DARK : WX_CLOUD}" d="${cloud}"/><path fill="${(dark ? WX_TINT_DARK : WX_TINT)[name]}" d="${parts.join("")}"/>`)} center / 32px no-repeat`;
+  }
+  return `<span class="wx" aria-hidden="true" style="${style}"></span>`; // the words beside it say the same
+}
+// NWS now and then sits on a request for many seconds and then fails it, while the same request sent
+// again answers at once. So send a second one if the first is slow or breaks, and take whichever answers.
+const SECOND_TRY_MS = 3000;
+function askTwice(url) {
+  return new Promise((resolve, reject) => {
+    let sent = 0;
+    let waiting = 0;
+    let timer;
+    const send = () => {
+      clearTimeout(timer);
+      sent++;
+      waiting++;
+      getJson(url).then((body) => {
+        clearTimeout(timer);
+        resolve(body);
+      }, (err) => {
+        waiting--;
+        const broke = !err.status || err.status >= 500; // a 404 is an answer: asking again won't change it
+        if (broke && sent < 2) return send();
+        if (broke && waiting) return; // the other one may still come through
+        clearTimeout(timer);
+        reject(err);
+      });
+    };
+    send();
+    timer = setTimeout(send, SECOND_TRY_MS);
+  });
+}
+
+// Forecast lookups, kept briefly so clicking around the same place doesn't ask NWS again.
+const recent = new Map(); // URL -> { at, request }
+function getProperties(url, keepMs) {
+  const hit = recent.get(url);
+  if (hit && Date.now() - hit.at < keepMs) return hit.request;
+  const request = askTwice(url).then((body) => body.properties);
+  request.catch(() => recent.delete(url));
+  recent.set(url, { at: Date.now(), request });
+  return request;
+}
+
+async function pool(items, size, task) {
+  const queue = [...items];
+  const worker = async () => {
+    while (queue.length) await task(queue.shift());
+  };
+  await Promise.all(Array.from({ length: size }, worker));
+}
+
+function inRing(x, y, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function contains(geometry, x, y) {
+  if (!geometry) return false;
+  const inPolygon = (rings) => inRing(x, y, rings[0]) && !rings.slice(1).some((hole) => inRing(x, y, hole));
+  if (geometry.type === "Polygon") return inPolygon(geometry.coordinates);
+  if (geometry.type === "MultiPolygon") return geometry.coordinates.some(inPolygon);
+  if (geometry.type === "GeometryCollection") return geometry.geometries.some((g) => contains(g, x, y));
+  return false;
+}
+
+// Fields for Home Assistant's visual card editor. Anything left empty uses the card's default.
+const number = (min, max, step = 1) => ({ number: { min, max, step, mode: "box" } });
+const EDITOR_FIELDS = [
+  { name: "area", selector: { text: {} }, label: "States", helper: "Two-letter codes, e.g. OK or OK,KS,TX. Empty: the state your home is in." },
+  { name: "fit", default: false, selector: { boolean: {} }, label: "Zoom to fit all alerts", helper: "Off: the map stays centered on home, at the zoom below." },
+  { name: "zoom", default: 7, selector: number(2, 18), label: "Zoom" },
+  { name: "latitude", selector: number(-90, 90, "any"), label: "Latitude", helper: "Empty: the Home Assistant location." },
+  { name: "longitude", selector: number(-180, 180, "any"), label: "Longitude", helper: "Empty: the Home Assistant location." },
+  {
+    name: "basemap",
+    default: "color",
+    selector: { select: { mode: "dropdown", options: Object.keys(BASEMAPS) } },
+    label: "Background map",
+    helper: "Alert colors are not affected.",
+  },
+  { name: "height", default: 450, selector: { text: {} }, label: "Map height", helper: 'Pixels, or "full" for a Panel view.' },
+  { name: "refresh", default: 120, selector: number(30, 3600), label: "Refresh every (seconds)" },
+  { name: "return_home", selector: number(1, 1440), label: "Return home after (minutes)", helper: "Empty: the map stays where you leave it." },
+];
+
+class NwsAlertMapCard extends HTMLElement {
+  static getConfigForm() {
+    return {
+      schema: EDITOR_FIELDS.map(({ label, helper, ...field }) => field),
+      computeLabel: (field) => EDITOR_FIELDS.find((f) => f.name === field.name)?.label,
+      computeHelper: (field) => EDITOR_FIELDS.find((f) => f.name === field.name)?.helper,
+      assertConfig: (config) => {
+        // The text box would mangle a YAML list, so leave those to the code editor.
+        if (Array.isArray(config.area)) throw new Error("area is a YAML list; edit it as code, or write it as OK,KS");
+      },
+    };
+  }
+
+  setConfig(config) {
+    // A YAML list becomes "OK,KS". A comma still being typed at either end is ignored.
+    const area = String(config.area || "").replace(/\s/g, "").toUpperCase().replace(/^,|,$/g, "");
+    if (area && !/^[A-Z]{2}(,[A-Z]{2})*$/.test(area)) throw new Error("area must be state codes, e.g. OK or OK,KS,TX");
+    const height = String(config.height ?? "").trim().toLowerCase();
+    if (height && height !== "full" && !(Number(height) > 0)) throw new Error('height must be a number of pixels, or "full"');
+    // The visual editor can leave a cleared field behind as "" or null; that must not override a default.
+    const given = Object.entries(config).filter(([, v]) => v !== "" && v !== null && v !== undefined);
+    this._config = { height: 450, refresh: 120, zoom: 7, ...Object.fromEntries(given), area };
+    if (height === "full") this._config.height = "full";
+    // Settings changed on a card that is already drawn (the editor preview): draw it again.
+    if (this._map || this._starting) this._scheduleRebuild();
+  }
+
+  // Waits for typing to pause, so each keystroke doesn't reload the alerts.
+  _scheduleRebuild() {
+    clearTimeout(this._rebuild);
+    this._rebuild = setTimeout(() => {
+      if (this._starting) return this._scheduleRebuild(); // let the first draw finish
+      this._teardown();
+      this._start();
+    }, 600);
+  }
+
+  _teardown() {
+    clearInterval(this._timer);
+    this._timer = null;
+    clearTimeout(this._click);
+    this._resize?.disconnect();
+    clearTimeout(this._homing);
+    this._map?.remove();
+    this._map = null;
+    this._popupLayer = null;
+    this._alerts = [];
+    this._fitted = false;
+    this._busy = false;
+    this._generation = (this._generation || 0) + 1; // a refresh still in flight is now out of date
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._start();
+  }
+
+  connectedCallback() {
+    // Back on screen: go home if the time allowed ran out while away, or carry on counting.
+    if (this._map && this._away) {
+      if (this._savedView()) this._homeClock();
+      else this._goHome();
+    }
+    this._start();
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._timer);
+    this._timer = null;
+    clearTimeout(this._homing); // a discarded card must not forget the view its successor is using
+  }
+
+  getCardSize() {
+    return this._config.height === "full" ? 12 : Math.ceil(this._config.height / 50) + 1;
+  }
+
+  _home() {
+    const c = this._config;
+    return [c.latitude ?? this._hass.config.latitude, c.longitude ?? this._hass.config.longitude];
+  }
+
+  // Where you moved the map is kept in this browser, so a rebuilt card (Home Assistant can make a new
+  // one after a spell in the background) comes back where you left it. Changing the card's home
+  // settings starts over.
+  _viewKey() {
+    const c = this._config;
+    return `${VIEW_KEY} ${this._home().join(",")} ${c.zoom} ${c.area} ${c.fit}`;
+  }
+
+  _savedView() {
+    try {
+      const view = JSON.parse(localStorage.getItem(this._viewKey()));
+      const limit = Number(this._config.return_home) * 60000;
+      if (view && !(limit > 0 && Date.now() - view.at >= limit)) return view;
+    } catch {
+      /* storage blocked */
+    }
+    return null;
+  }
+
+  // Only after you have used the map: the card's own zooming and resizing is not a choice of yours.
+  _keepView() {
+    if (!this._touched || !this.isConnected || !this._map.getContainer().offsetWidth) return;
+    const { lat, lng } = this._map.getCenter();
+    this._away = true;
+    this._movedAt = Date.now();
+    try {
+      localStorage.setItem(this._viewKey(), JSON.stringify({ lat, lng, zoom: this._map.getZoom(), at: this._movedAt }));
+    } catch {
+      /* not remembered */
+    }
+    this._homeClock();
+  }
+
+  _homeClock() {
+    clearTimeout(this._homing);
+    const limit = Number(this._config.return_home) * 60000;
+    if (limit > 0) this._homing = setTimeout(() => this._goHome(), Math.max(0, this._movedAt + limit - Date.now()));
+  }
+
+  _goHome() {
+    clearTimeout(this._homing);
+    this._touched = this._away = false;
+    try {
+      localStorage.removeItem(this._viewKey());
+    } catch {
+      /* nothing was kept */
+    }
+    this._map.closePopup();
+    const bounds = String(this._config.fit) === "true" ? this._alertBounds() : null;
+    if (bounds?.isValid()) this._map.fitBounds(bounds, { animate: false });
+    else this._map.setView(this._home(), this._config.zoom, { animate: false });
+  }
+
+  _alertBounds() {
+    return this._L.geoJSON(this._alerts.filter((a) => a.geometry).map((a) => a.geometry)).getBounds();
+  }
+
+  // The state the home point is in, from its county code (OKC109 is in OK). Empty where NWS has none.
+  async _homeState(point) {
+    if (this._state?.point !== point) {
+      let county = "";
+      try {
+        county = (await getJson(`https://api.weather.gov/points/${point}`)).properties.county || "";
+      } catch (err) {
+        if (err.message !== "HTTP 404") throw err; // try again on the next refresh
+      }
+      this._state = { point, code: county.split("/").pop().slice(0, 2) };
+    }
+    return this._state.code;
+  }
+
+  async _start() {
+    if (!this.isConnected || !this._hass || !this._config || this._timer || this._starting) return;
+    this._starting = true;
+    try {
+      if (!this._map) await this._build();
+      await this._refresh();
+      if (this.isConnected) {
+        this._timer = setInterval(() => this._refresh(), Math.max(30, this._config.refresh) * 1000);
+      }
+    } catch (err) {
+      this.textContent = `NWS alert map failed to load: ${err.message}`;
+    } finally {
+      this._starting = false;
+    }
+  }
+
+  async _build() {
+    const L = Leaflet;
+    this._L = L;
+    const root = this.shadowRoot || this.attachShadow({ mode: "open" });
+    // "full": the card takes the window below the HA header and the map takes what the status bar leaves.
+    const full = this._config.height === "full";
+    root.innerHTML = `
+      <style>${LEAFLET_CSS}</style>
+      <style>
+        ha-card { display:flex; flex-direction:column; overflow:hidden; ${full ? "height:calc(100vh - var(--header-height, 56px)); height:calc(100dvh - var(--header-height, 56px));" : ""} }
+        #map { ${full ? "flex:1; min-height:0;" : `height:${Number(this._config.height)}px;`} isolation:isolate; }
+        /* An arrow is easier to aim than the drag hand: use it over alerts, except mid-drag. */
+        #map.pick { cursor:default; }
+        #map.dragging { cursor:grabbing; }
+        .leaflet-tile-pane { filter:${BASEMAPS[this._config.basemap] || "none"}; }
+        /* The glow around a new warning. */
+        .leaflet-haloPulse-pane { animation:halo 1.6s ease-in-out infinite; }
+        @keyframes halo { 50% { opacity:0.15; } }
+        @media (prefers-reduced-motion: reduce) { .leaflet-haloPulse-pane { animation:none; } }
+        #status { padding:6px 12px; font-size:13px; }
+        #status.error { background:#b00020; color:#fff; }
+        .leaflet-tooltip, .leaflet-popup-content { color:#111; font-size:13px; }
+        .leaflet-tooltip { white-space:normal; width:max-content; max-width:280px; }
+        .alert { border-left:6px solid; padding-left:8px; margin:6px 0; }
+        .alert pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
+        /* The one that lit the halo: a wider bar that pulses for a minute, and words for those who can't see it pulse. */
+        .alert.news { border-left-width:10px; animation:news 1.6s ease-in-out 38; }
+        .alert.news.read { animation:none; } /* its text has been opened: stop blinking beside it */
+        .alert .tag { font-weight:bold; }
+        @keyframes news { 50% { border-left-color:transparent; } }
+        @media (prefers-reduced-motion: reduce) { .alert.news { animation:none; } }
+        .outlook { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
+        .dim { color:#555; }
+        .forecast button { font:inherit; cursor:pointer; margin:6px 6px 4px 0; padding:3px 10px; border:1px solid #bbb; border-radius:4px; background:#fff; }
+        .forecast button[aria-pressed="true"] { background:#111; border-color:#111; color:#fff; }
+        .period { display:flex; gap:8px; align-items:flex-start; border-top:1px solid #ddd; padding:4px 0; }
+        .period .wx { flex:none; display:block; width:40px; height:40px; margin-top:2px; -webkit-mask-position:center; mask-position:center;
+          -webkit-mask-size:32px; mask-size:32px; -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat; }
+        /* The dark basemap is a theme: its pop-ups and controls go dark with it. */
+        #map.dark { background:#070a16; }
+        #map.dark :is(.leaflet-popup-content-wrapper, .leaflet-popup-tip, .leaflet-tooltip) { background:#222853; color:#e6e8f5; border:1px solid #6f78cc; }
+        #map.dark .leaflet-tooltip::before { border-top-color:#6f78cc; }
+        #map.dark .leaflet-popup-content { color:#e6e8f5; color-scheme:dark; }
+        #map.dark .dim { color:#aab0d4; }
+        #map.dark .leaflet-popup-content :is(summary, a) { color:#22e0f0; }
+        #map.dark :is(.outlook, .period) { border-top-color:#3d4478; }
+        #map.dark .forecast button { background:#101328; border-color:#3d4478; color:#22e0f0; }
+        #map.dark .forecast button[aria-pressed="true"] { background:#22e0f0; border-color:#22e0f0; color:#070a16; }
+        #map.dark .leaflet-bar a { background:#101328; color:#22e0f0; border-color:#2b2550; }
+        #map.dark .leaflet-control-attribution { background:rgba(16,19,40,.92); color:#aab0d4; }
+        #map.dark .leaflet-control-attribution a { color:#22e0f0; }
+      </style>
+      <ha-card><div id="map"></div><div id="status">Loading alerts…</div></ha-card>`;
+
+    const home = this._home();
+    this._map = L.map(root.getElementById("map")).setView(home, this._config.zoom);
+    this._touched = this._away = false;
+    const saved = this._savedView();
+    if (saved) {
+      this._map.setView([saved.lat, saved.lng], saved.zoom, { animate: false });
+      this._away = this._fitted = true; // your view wins over fitting to the alerts
+      this._movedAt = saved.at;
+      this._homeClock();
+    }
+    for (const type of ["pointerdown", "wheel", "keydown"]) {
+      const used = () => {
+        this._touched = true;
+        if (this._away) this._keepView(); // reading counts as much as moving: restart the clock
+      };
+      this._map.getContainer().addEventListener(type, used, { capture: true, passive: true });
+    }
+    this._map.on("moveend", () => this._keepView());
+    const HomeButton = L.Control.extend({
+      options: { position: "topleft" },
+      onAdd: () => {
+        const bar = L.DomUtil.create("div", "leaflet-bar");
+        const button = L.DomUtil.create("a", "", bar);
+        Object.assign(button, { href: "#", title: "Home", innerHTML: HOME_ICON });
+        button.setAttribute("role", "button");
+        button.setAttribute("aria-label", "Home");
+        L.DomEvent.disableClickPropagation(bar);
+        L.DomEvent.on(button, "click", (e) => {
+          L.DomEvent.preventDefault(e);
+          this._goHome();
+        });
+        return bar;
+      },
+    });
+    new HomeButton().addTo(this._map);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 18,
+      referrerPolicy: "origin", // HA sends no referrer by default and OSM rejects that
+      attribution: "&copy; OpenStreetMap contributors",
+    }).addTo(this._map);
+    if (this._config.basemap === "dark") this._map.getContainer().classList.add("dark");
+    // Under every alert shape, so a halo never covers one. The pulsing ones share a layer that fades.
+    this._haloRenderers = {};
+    for (const pane of ["halo", "haloPulse"]) {
+      this._map.createPane(pane).style.zIndex = 390;
+      this._haloRenderers[pane] = haloRenderer(L, pane);
+    }
+    this._halos = L.layerGroup().addTo(this._map);
+    this._haloOf = new Map(); // alert id -> its halo on the map
+    this._firstShown ??= new Map(); // alert id -> when its halo could first be seen
+    this._map.on("moveend", () => this._startClocks());
+    this._shapes = L.layerGroup().addTo(this._map);
+    L.circleMarker(home, { radius: 6, color: "#000", fillColor: "#fff", fillOpacity: 1, interactive: false }).addTo(this._map);
+    this._tooltip = L.tooltip({ direction: "auto", offset: [12, 0] }); // opens toward the middle of the map
+    this._map.on("mousemove", (e) => {
+      // Over a button a click works the button, so don't offer the alert underneath it.
+      if (e.originalEvent.target.closest?.(".leaflet-control")) return this._tooltip.remove();
+      this._hover(e.latlng);
+    });
+    this._map.on("mouseout movestart", () => this._tooltip.remove());
+    // Runs before Leaflet closes an open pop-up, so a click that only dismisses one stays a dismissal.
+    let dismissing = false;
+    this._map.on("preclick", () => { dismissing = Boolean(this._popupLayer && this._map.hasLayer(this._popupLayer)); });
+    // A double-click starts out as a click, so wait a moment before answering one.
+    this._map.on("click", (e) => {
+      clearTimeout(this._click);
+      if (!dismissing) this._click = setTimeout(() => this._popup(e.latlng), CLICK_WAIT_MS);
+    });
+    this._map.on("dblclick", () => clearTimeout(this._click));
+    const container = this._map.getContainer();
+    this._map.on("dragstart", () => {
+      clearTimeout(this._click);
+      container.classList.add("dragging");
+    });
+    this._map.on("dragend", () => container.classList.remove("dragging"));
+    this._resize = new ResizeObserver(() => this._map?.invalidateSize());
+    this._resize.observe(root.getElementById("map"));
+  }
+
+  async _refresh() {
+    if (this._busy) return;
+    this._busy = true;
+    const generation = this._generation;
+    const status = this.shadowRoot.getElementById("status");
+    try {
+      const [lat, lon] = this._home();
+      const point = `${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
+      const area = this._config.area || (await this._homeState(point));
+      const query = area ? `area=${area}` : `point=${point}`;
+      const data = await getJson(`https://api.weather.gov/alerts/active?status=actual&${query}`);
+
+      let missing = 0;
+      const alerts = data.features
+        .filter((f) => f.properties.messageType !== "Cancel" && !isDead(f.properties))
+        .map((f) => ({ p: f.properties, geometry: f.geometry, fromZones: !f.geometry }));
+
+      // Watches and most advisories have no polygon, only a list of zones.
+      await pool(alerts.filter((a) => a.fromZones), 5, async (a) => {
+        const results = await Promise.allSettled((a.p.affectedZones || []).map(zoneGeometry));
+        const geometries = results.filter((r) => r.status === "fulfilled" && r.value).map((r) => r.value);
+        if (geometries.length) a.geometry = { type: "GeometryCollection", geometries };
+        if (geometries.length < results.length || !results.length) missing++;
+      });
+
+      if (generation !== this._generation) return; // the settings changed while this was loading
+
+      // Draw zone shapes first and the most severe polygons last (on top).
+      alerts.sort((a, b) => b.fromZones - a.fromZones || rankOf(a.p) - rankOf(b.p));
+      this._alerts = alerts;
+      this._draw();
+
+      status.className = missing ? "error" : "";
+      status.textContent =
+        `${alerts.length} active alert${alerts.length === 1 ? "" : "s"} ${area ? `in ${area.replaceAll(",", ", ")}` : "at home"} · checked ${new Date().toLocaleTimeString()}` +
+        (missing ? ` · ${missing} not fully drawn (zone shape unavailable)` : "") +
+        ` · card v${VERSION}`;
+    } catch (err) {
+      // Keep the last shapes on screen, but say plainly that they may be old.
+      status.className = "error";
+      status.textContent = `Alert update failed (${err.message}). The map may be out of date.`;
+    } finally {
+      if (generation === this._generation) this._busy = false;
+    }
+  }
+
+  _draw() {
+    this._shapes.clearLayers();
+    this._halos.clearLayers();
+    this._haloOf.clear();
+    const seen = readSeen();
+    for (const a of this._alerts) {
+      if (!a.geometry) continue;
+      const color = colorFor(a.p);
+      const later = Date.parse(a.p.onset || a.p.effective) > Date.now(); // not in effect yet: draw it quieter
+      this._L
+        .geoJSON(a.geometry, {
+          interactive: false,
+          style: {
+            color, weight: a.fromZones ? 1 : QUIET.has(a.p.event) ? 1.5 : 3, dashArray: a.fromZones ? "4" : null,
+            opacity: later ? 0.6 : 1, fillOpacity: later ? 0.05 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
+          },
+        })
+        .addTo(this._shapes);
+      if (a.p.event.endsWith("Warning") && isNews(a.p) && Date.now() - Date.parse(a.p.sent) < FRESH_MS && !seen.includes(a.p.id)) {
+        this._addHalo(a);
+      }
+    }
+    const bounds = this._alertBounds();
+    const fit = String(this._config.fit) === "true"; // accept true or "true"
+    if (fit && !this._fitted && bounds.isValid()) {
+      this._map.fitBounds(bounds);
+      this._fitted = true;
+    }
+    this._startClocks();
+  }
+
+  _addHalo(a) {
+    const left = PULSE_MS - (Date.now() - (this._firstShown.get(a.p.id) ?? Date.now()));
+    const pane = left > 0 ? "haloPulse" : "halo";
+    const halo = this._L.polygon(this._L.GeoJSON.coordsToLatLngs(polygonsOf(a.geometry), 2), {
+      pane,
+      renderer: this._haloRenderers[pane],
+      interactive: false,
+      haloColor: colorFor(a.p),
+      weight: 30, // only sets how far around the shape Leaflet redraws: room for the glow
+    }).addTo(this._halos);
+    if (this._firstShown.has(a.p.id) && left > 0) this._settle(halo, left);
+    this._haloOf.set(a.p.id, halo);
+  }
+
+  // Stop the pulse: move the halo to the layer that holds still.
+  _settle(halo, after) {
+    const halos = this._halos;
+    setTimeout(() => {
+      if (!halos.hasLayer(halo)) return; // redrawn or opened since
+      halos.removeLayer(halo);
+      Object.assign(halo.options, { pane: "halo", renderer: this._haloRenderers.halo });
+      halos.addLayer(halo);
+    }, after);
+  }
+
+  // Start the minute for each halo that is now on screen and big enough to notice.
+  _startClocks() {
+    if (document.hidden) return;
+    for (const [id, halo] of this._haloOf) {
+      if (this._firstShown.has(id)) continue;
+      const box = halo.getBounds();
+      if (!box.isValid() || !this._map.getBounds().intersects(box)) continue;
+      const size = this._map.latLngToContainerPoint(box.getNorthEast()).subtract(this._map.latLngToContainerPoint(box.getSouthWest()));
+      if (Math.max(Math.abs(size.x), Math.abs(size.y)) < SEEABLE_PX) continue;
+      this._firstShown.set(id, Date.now());
+      this._settle(halo, PULSE_MS);
+    }
+  }
+
+  // Opening an alert is seeing it. An extension arrives under a new id, so it is news again.
+  _markSeen(list) {
+    const ids = list.map((a) => a.p.id).filter((id) => this._haloOf.has(id));
+    if (!ids.length) return;
+    for (const id of ids) {
+      this._halos.removeLayer(this._haloOf.get(id));
+      this._haloOf.delete(id);
+    }
+    try {
+      localStorage.setItem(SEEN_KEY, JSON.stringify([...readSeen(), ...ids].slice(-200)));
+    } catch {
+      /* not remembered */
+    }
+  }
+
+  // Every alert whose shape covers the point, most severe first.
+  _at({ lat, lng }) {
+    return this._alerts.filter((a) => contains(a.geometry, lng, lat)).reverse();
+  }
+
+  _hover(latlng) {
+    const hits = this._at(latlng);
+    this._map.getContainer().classList.toggle("pick", hits.length > 0);
+    const popupOpen = this._popupLayer && this._map.hasLayer(this._popupLayer);
+    if (!hits.length || popupOpen) return this._tooltip.remove();
+    const html = hits
+      .map((a) => `<div class="alert" style="border-color:${colorFor(a.p)}"><b>${esc(a.p.event)}</b><br>${esc(span(a.p))}</div>`)
+      .join("");
+    this._tooltip.setLatLng(latlng).setContent(html).addTo(this._map);
+    // Near the top or bottom edge, slide the box back inside the map.
+    const box = this._tooltip.getElement();
+    box.style.marginTop = box.style.marginLeft = "";
+    const tip = box.getBoundingClientRect();
+    const view = this._map.getContainer().getBoundingClientRect();
+    const over = tip.bottom - (view.bottom - 4);
+    const under = view.top + 4 - tip.top;
+    const shift = under > 0 ? under : over > 0 ? -Math.min(over, tip.top - view.top - 4) : 0;
+    if (shift) box.style.marginTop = `${shift}px`;
+    // The zoom buttons always draw on top of the box, so move it out from under them.
+    const zoom = this._map.zoomControl.getContainer().getBoundingClientRect();
+    const moved = box.getBoundingClientRect();
+    if (moved.left < zoom.right && moved.right > zoom.left && moved.top < zoom.bottom && moved.bottom > zoom.top) {
+      const margin = parseFloat(getComputedStyle(box).marginLeft) || 0; // Leaflet's own gap beside the pointer
+      box.style.marginLeft = `${margin + zoom.right + 4 - moved.left}px`;
+    }
+  }
+
+  _popup(latlng) {
+    const hits = this._at(latlng);
+    this._tooltip.remove();
+    const news = new Set(hits.filter((a) => this._haloOf.has(a.p.id))); // note them before opening clears the halo
+    this._markSeen(hits);
+    const html = hits
+      .map((a) => {
+        const p = a.p;
+        const change = (p.parameters?.VTEC || []).some((v) => v.slice(2, 7) === ".NEW.") ? "New" : "Updated";
+        const tag = news.has(a) ? `<div class="tag">${change} ${esc(when(p.sent))}</div>` : "";
+        return `<div class="alert${news.has(a) ? " news" : ""}" style="border-color:${colorFor(p)}">${tag}
+          <b>${esc(p.event)}</b>${p.severity && p.severity !== "Unknown" ? ` (${esc(p.severity)})` : ""}<br>
+          ${esc(when(p.onset || p.effective))} to ${esc(when(p.ends || p.expires))}
+          <details name="alert-text"><summary>Full text</summary>
+          <pre>${esc(p.headline)}</pre><pre>${esc(areaNames(p))}</pre>
+          <pre>${esc(unwrap(p.description))}</pre><pre>${esc(unwrap(p.instruction))}</pre></details></div>`;
+      })
+      .join("");
+    // Pass an element, not a string: update() would rebuild a string and close the section again.
+    const content = document.createElement("div");
+    // Same name as the alert texts, so opening one closes the others.
+    content.innerHTML = `${html || "<div>No alerts drawn at this spot.</div>"}
+      <div class="outlook"><div class="alert" style="border-color:#0aa2c0"><b>Outlook</b><br>
+        <span class="dim where">NWS forecast for this spot</span>
+        <details name="alert-text"><summary>Forecast</summary><div class="forecast"></div></details></div></div>`;
+    // One width whatever is open, so only the height changes. A narrow card leaves room for the buttons on the left.
+    const width = Math.min(320, this._map.getSize().x - 104);
+    const popup = this._L.popup({
+      minWidth: width, maxWidth: width, maxHeight: Math.max(200, this._map.getSize().y - 100),
+      autoPanPaddingTopLeft: [52, 5], // pan until it is out from under the zoom and Home buttons
+    })
+      .setLatLng(latlng)
+      .setContent(content)
+      .openOn(this._map);
+    // Pop-ups grow upward and Leaflet only pans them into view when they open, so fit again
+    // when "Full text" is toggled and after a zoom.
+    const refit = () => {
+      const scroller = content.parentNode;
+      const top = scroller.scrollTop;
+      popup.options.maxHeight = Math.max(200, this._map.getSize().y - 100);
+      popup._autopanning = false; // Leaflet 1.9.4 leaves this set after a pan, which skips the next one
+      popup.update();
+      scroller.scrollTop = top;
+    };
+    content.addEventListener("toggle", (e) => {
+      refit();
+      if (!e.target.open) return;
+      e.target.closest(".alert")?.classList.add("read");
+      // What was opened may be below the fold, or carried off the top as another text closes.
+      reveal(content, e.target.closest(".alert") || e.target);
+    }, true); // "toggle" does not bubble
+    this._map.on("zoomend", refit);
+    popup.once("remove", () => this._map.off("zoomend", refit));
+    this._popupLayer = popup;
+    const outlook = content.querySelector(".outlook details");
+    outlook.addEventListener("toggle", () => {
+      if (!outlook.open) return;
+      // The forecast arrives later and makes the block tall, so bring it into view again then.
+      const settle = () => {
+        refit();
+        if (outlook.open) reveal(content, content.querySelector(".outlook .alert"));
+      };
+      this._forecast(latlng, content.querySelector(".outlook"), popup, settle);
+    });
+  }
+
+  // The NWS forecast for the clicked spot, daily or hourly, fetched when it is opened.
+  async _forecast(latlng, block, popup, refit) {
+    const box = block.querySelector(".forecast");
+    if (box.dataset.done || box.dataset.busy) return;
+    box.dataset.busy = "yes";
+    box.textContent = "Loading…";
+    const { lat, lng } = latlng.wrap();
+    try {
+      const point = await getProperties(`https://api.weather.gov/points/${+lat.toFixed(4)},${+lng.toFixed(4)}`, 3600000);
+      const near = point.relativeLocation?.properties;
+      if (near) block.querySelector(".where").textContent = `near ${near.city}, ${near.state}`;
+      box.innerHTML = '<button type="button">Daily</button><button type="button">Hourly</button><div></div>';
+      box.dataset.done = "yes";
+      const list = box.querySelector("div");
+      const buttons = [...box.querySelectorAll("button")];
+      const metric = this._hass.config.unit_system?.temperature === "°C";
+      let wanted = "";
+      const show = async (label) => {
+        wanted = label;
+        buttons.forEach((button) => button.setAttribute("aria-pressed", button.textContent === label));
+        list.textContent = "Loading…";
+        const hourly = label === "Hourly";
+        try {
+          const url = hourly ? point.forecastHourly : point.forecast;
+          const { periods } = await getProperties(url + (metric ? "?units=si" : ""), 900000);
+          if (wanted !== label) return; // switched while this was loading
+          list.innerHTML = periods.slice(0, hourly ? 24 : 8).map((p) => this._period(p, hourly)).join("");
+        } catch (err) {
+          console.warn("forecast failed:", err);
+          if (wanted === label) list.textContent = "Could not load the forecast. Try again.";
+        }
+        if (this._map?.hasLayer(popup)) refit();
+      };
+      buttons.forEach((button) => button.addEventListener("click", () => show(button.textContent)));
+      show("Daily");
+    } catch (err) {
+      console.warn("forecast failed:", err);
+      box.textContent = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close and open it to retry.";
+    }
+    delete box.dataset.busy;
+    if (this._map?.hasLayer(popup)) refit();
+  }
+
+  _period(p, hourly) {
+    const rain = p.probabilityOfPrecipitation?.value;
+    // Hourly times are read straight from the stamp, so they show the forecast point's clock.
+    const hour = Number(p.startTime.slice(11, 13));
+    const day = new Date(`${p.startTime.slice(0, 10)}T12:00`).toLocaleDateString([], { weekday: "short" });
+    const name = hourly ? `${day} ${hour % 12 || 12} ${hour < 12 ? "AM" : "PM"}` : p.name;
+    return `<div class="period">${wxIcon(p, this._config.basemap === "dark")}<div><b>${esc(name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}
+      <div class="dim">${esc(p.shortForecast)}</div><div class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</div></div></div>`;
+  }
+}
+
+customElements.define("nws-alert-map-card", NwsAlertMapCard);
+window.customCards = window.customCards || [];
+window.customCards.push({ type: "nws-alert-map-card", name: "NWS Alert Map", description: "Active NWS alert polygons with hover and pop-up details" });

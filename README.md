@@ -55,9 +55,13 @@ The map remembers where you moved it, even if the dashboard reloads. The house b
 - **Dashed outline:** the alert has no polygon, so the card draws the whole forecast or county zones it names. That covers most watches and advisories, and some warnings too. The style shows where the shape came from, not how serious the alert is.
 - **Red status bar:** an update failed or a shape could not be loaded. Do not treat the map as current.
 
+## Building
+
+`nws-alert-map-card.js` is built from `src/nws-alert-map-card.js` and the Leaflet files in `src/leaflet/`. Edit the source, then run `src/build.ps1` in PowerShell.
+
 ## What it contacts
 
-Your browser connects directly to `api.weather.gov` (alerts, zone shapes, and the forecast for a spot you click), `unpkg.com` (the Leaflet map library) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none.
+Your browser connects directly to `api.weather.gov` (alerts, zone shapes, and the forecast for a spot you click) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none. The Leaflet 1.9.4 map library is built into the card (BSD 2-Clause license, included in the file), so no code is loaded from another server.
 
 ## Don't rely on this alone
 
