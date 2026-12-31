@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "34"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "35"; // shown in the status line, to tell which file the browser loaded
 /* @leaflet */
 
 const EVENT_COLORS = {
@@ -44,6 +44,8 @@ const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc
 const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
 // NWS gives avalanche alerts no severity. A Warning is urgent, so it goes just above the severe ones.
 const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : RANK[p.severity] || 0);
+// Pop-ups and hover lists run worst first: severity, then warning, watch, advisory. (Drawing order differs.)
+const kindOf = (event) => (/Warning$/.test(event) ? 3 : /Watch$/.test(event) ? 2 : /Advisory$/.test(event) ? 1 : 0);
 // Filters for the background tiles only; alert shapes are drawn on a separate layer.
 const BASEMAPS = { color: "none", gray: "grayscale(1)", dark: "grayscale(1) invert(1) brightness(0.85)" };
 
@@ -74,6 +76,9 @@ const colorFor = (p) => EVENT_COLORS[p.event] || SEVERITY_COLORS[p.severity] || 
 const QUIET = new Set(["Flood Advisory"]);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 // The clock where the alert is (NWS stamps each time with its UTC offset), plus the viewer's when it differs.
+// A line may break between the two clocks, never inside one.
+const together = (text) => text.replace(/ /g, "\u00a0");
+
 function when(s) {
   if (!s) return "unknown";
   const at = new Date(s);
@@ -82,10 +87,10 @@ function when(s) {
   const m = /([+-])(\d\d):(\d\d)$/.exec(s);
   const offset = m ? (m[1] === "-" ? -1 : 1) * (m[2] * 60 + Number(m[3])) : 0;
   // No US area is on UTC, so a zero offset says nothing about local time.
-  if (!offset || offset === -at.getTimezoneOffset()) return mine;
+  if (!offset || offset === -at.getTimezoneOffset()) return together(mine);
   const there = new Date(at.getTime() + offset * 60000);
   const theirs = there.toLocaleString([], { weekday: "short", ...clock, timeZone: "UTC" });
-  return `${theirs} (${there.getUTCDay() === at.getDay() ? at.toLocaleTimeString([], clock) : mine} your time)`;
+  return `${together(theirs)} ${together(`(${there.getUTCDay() === at.getDay() ? at.toLocaleTimeString([], clock) : mine} your time)`)}`;
 }
 
 // Name the start only when it is still ahead, so tomorrow's watch doesn't read as in effect now.
@@ -791,7 +796,8 @@ class NwsAlertMapCard extends HTMLElement {
 
   // Every alert whose shape covers the point, most severe first.
   _at({ lat, lng }) {
-    return this._alerts.filter((a) => contains(a.geometry, lng, lat)).reverse();
+    return this._alerts.filter((a) => contains(a.geometry, lng, lat)).reverse()
+      .sort((a, b) => rankOf(b.p) - rankOf(a.p) || kindOf(b.p.event) - kindOf(a.p.event));
   }
 
   _hover(latlng) {
