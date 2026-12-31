@@ -2,7 +2,22 @@
 
 A Home Assistant dashboard card that draws every active National Weather Service alert on a map. Hover to list the alerts covering a spot, click or tap anywhere for the full text or the local forecast.
 
-![Alert areas over California with two watches listed for one spot](images/screenshot.jpg)
+![Every active alert across California and Nevada, warnings drawn boldly over watches and advisories](images/overview.webp)
+
+<table>
+  <tr>
+    <th width="33%">Every alert at a spot, worst first</th>
+    <th width="33%">The full NWS text</th>
+    <th width="33%">The local forecast</th>
+  </tr>
+  <tr valign="top">
+    <td><img src="images/alert-list.webp" alt="Pop-up listing a Flash Flood Warning, two watches and a Flood Advisory, each with its times"></td>
+    <td><img src="images/full-text.png" alt="The same pop-up with the Flash Flood Warning text opened"></td>
+    <td><img src="images/forecast.png" alt="Daily forecast for the clicked spot, with weather icons"></td>
+  </tr>
+</table>
+
+Click any picture to enlarge it.
 
 It reads `api.weather.gov` directly, so it needs no integration, account or API key. It covers the United States and its territories.
 
