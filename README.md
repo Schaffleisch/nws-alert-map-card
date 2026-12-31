@@ -1,6 +1,6 @@
 # NWS Alert Map card
 
-A Home Assistant dashboard card that draws every active National Weather Service alert on a map. Hover to list the alerts covering a spot, click or tap anywhere for the full text or the local forecast.
+A Home Assistant dashboard card that draws active National Weather Service alerts on a map for the Home Assistant home location's state and selected others. Hover to list the alerts covering a spot, click or tap anywhere for the full text or the local forecast.
 
 ![Every active alert across California and Nevada, warnings drawn boldly over watches and advisories](images/overview.webp)
 
