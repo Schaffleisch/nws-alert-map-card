@@ -13,7 +13,7 @@
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
  */
-const VERSION = "32"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "33"; // shown in the status line, to tell which file the browser loaded
 const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/";
 
 const EVENT_COLORS = {
@@ -101,16 +101,23 @@ const polygonsOf = (g) =>
 
 // A halo glows outside its alert's area only: stroke every outline, then rub out the inside, which
 // also removes the lines between zones.
-function haloRenderer(L, pane, color) {
+function haloRenderer(L, pane) {
   const renderer = L.canvas({ pane });
-  renderer._fillStroke = (ctx) => {
+  renderer._fillStroke = (ctx, layer) => {
     ctx.save();
     ctx.lineJoin = "round";
-    ctx.lineWidth = 10;
-    ctx.strokeStyle = ctx.shadowColor = color();
-    ctx.shadowBlur = L.Browser.retina ? 16 : 8;
+    ctx.lineWidth = 12; // wider and softer than the outline, in the alert's own color
+    ctx.strokeStyle = ctx.shadowColor = layer.options.haloColor;
+    ctx.shadowBlur = L.Browser.retina ? 20 : 10;
     ctx.stroke();
     ctx.shadowColor = "transparent";
+    // A thin dark edge round the colored band, so that pale colors such as lime still stand out.
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = "rgba(0,0,0,.75)";
+    ctx.stroke();
+    ctx.lineWidth = 12;
+    ctx.strokeStyle = layer.options.haloColor;
+    ctx.stroke();
     ctx.globalCompositeOperation = "destination-out";
     ctx.fillStyle = "#000";
     ctx.fill("nonzero");
@@ -455,9 +462,9 @@ class NwsAlertMapCard extends HTMLElement {
     if (!this._touched || !this.isConnected || !this._map.getContainer().offsetWidth) return;
     const { lat, lng } = this._map.getCenter();
     this._away = true;
-    this._at = Date.now();
+    this._movedAt = Date.now();
     try {
-      localStorage.setItem(this._viewKey(), JSON.stringify({ lat, lng, zoom: this._map.getZoom(), at: this._at }));
+      localStorage.setItem(this._viewKey(), JSON.stringify({ lat, lng, zoom: this._map.getZoom(), at: this._movedAt }));
     } catch {
       /* not remembered */
     }
@@ -467,7 +474,7 @@ class NwsAlertMapCard extends HTMLElement {
   _homeClock() {
     clearTimeout(this._homing);
     const limit = Number(this._config.return_home) * 60000;
-    if (limit > 0) this._homing = setTimeout(() => this._goHome(), Math.max(0, this._at + limit - Date.now()));
+    if (limit > 0) this._homing = setTimeout(() => this._goHome(), Math.max(0, this._movedAt + limit - Date.now()));
   }
 
   _goHome() {
@@ -532,7 +539,7 @@ class NwsAlertMapCard extends HTMLElement {
         #map.pick { cursor:default; }
         #map.dragging { cursor:grabbing; }
         .leaflet-tile-pane { filter:${BASEMAPS[this._config.basemap] || "none"}; }
-        /* White on the dark map, dark on the light ones. */
+        /* The glow around a new warning. */
         .leaflet-haloPulse-pane { animation:halo 1.6s ease-in-out infinite; }
         @keyframes halo { 50% { opacity:0.15; } }
         @media (prefers-reduced-motion: reduce) { .leaflet-haloPulse-pane { animation:none; } }
@@ -542,6 +549,11 @@ class NwsAlertMapCard extends HTMLElement {
         .leaflet-tooltip { white-space:normal; width:max-content; max-width:280px; }
         .alert { border-left:6px solid; padding-left:8px; margin:6px 0; }
         .alert pre { white-space:pre-wrap; font:inherit; margin:6px 0 0; }
+        /* The one that lit the halo: a wider bar that pulses for a minute, and words for those who can't see it pulse. */
+        .alert.news { border-left-width:10px; animation:news 1.6s ease-in-out 38; }
+        .alert .tag { font-weight:bold; }
+        @keyframes news { 50% { border-left-color:transparent; } }
+        @media (prefers-reduced-motion: reduce) { .alert.news { animation:none; } }
         .outlook { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
         .dim { color:#555; }
         .forecast button { font:inherit; cursor:pointer; margin:6px 6px 4px 0; padding:3px 10px; border:1px solid #bbb; border-radius:4px; background:#fff; }
@@ -581,7 +593,7 @@ class NwsAlertMapCard extends HTMLElement {
     if (saved) {
       this._map.setView([saved.lat, saved.lng], saved.zoom, { animate: false });
       this._away = this._fitted = true; // your view wins over fitting to the alerts
-      this._at = saved.at;
+      this._movedAt = saved.at;
       this._homeClock();
     }
     for (const type of ["pointerdown", "wheel", "keydown"]) {
@@ -616,11 +628,10 @@ class NwsAlertMapCard extends HTMLElement {
     }).addTo(this._map);
     if (this._config.basemap === "dark") this._map.getContainer().classList.add("dark");
     // Under every alert shape, so a halo never covers one. The pulsing ones share a layer that fades.
-    const glow = () => (this._config.basemap === "dark" ? "#fff" : "#111");
     this._haloRenderers = {};
     for (const pane of ["halo", "haloPulse"]) {
       this._map.createPane(pane).style.zIndex = 390;
-      this._haloRenderers[pane] = haloRenderer(L, pane, glow);
+      this._haloRenderers[pane] = haloRenderer(L, pane);
     }
     this._halos = L.layerGroup().addTo(this._map);
     this._haloOf = new Map(); // alert id -> its halo on the map
@@ -738,6 +749,7 @@ class NwsAlertMapCard extends HTMLElement {
       pane,
       renderer: this._haloRenderers[pane],
       interactive: false,
+      haloColor: colorFor(a.p),
       weight: 30, // only sets how far around the shape Leaflet redraws: room for the glow
     }).addTo(this._halos);
     if (this._firstShown.has(a.p.id) && left > 0) this._settle(halo, left);
@@ -819,11 +831,14 @@ class NwsAlertMapCard extends HTMLElement {
   _popup(latlng) {
     const hits = this._at(latlng);
     this._tooltip.remove();
+    const news = new Set(hits.filter((a) => this._haloOf.has(a.p.id))); // note them before opening clears the halo
     this._markSeen(hits);
     const html = hits
       .map((a) => {
         const p = a.p;
-        return `<div class="alert" style="border-color:${colorFor(p)}">
+        const change = (p.parameters?.VTEC || []).some((v) => v.slice(2, 7) === ".NEW.") ? "New" : "Updated";
+        const tag = news.has(a) ? `<div class="tag">${change} ${esc(when(p.sent))}</div>` : "";
+        return `<div class="alert${news.has(a) ? " news" : ""}" style="border-color:${colorFor(p)}">${tag}
           <b>${esc(p.event)}</b>${p.severity && p.severity !== "Unknown" ? ` (${esc(p.severity)})` : ""}<br>
           ${esc(when(p.onset || p.effective))} to ${esc(when(p.ends || p.expires))}
           <details name="alert-text"><summary>Full text</summary>
@@ -838,9 +853,12 @@ class NwsAlertMapCard extends HTMLElement {
       <div class="outlook"><div class="alert" style="border-color:#0aa2c0"><b>Outlook</b><br>
         <span class="dim where">NWS forecast for this spot</span>
         <details name="alert-text"><summary>Forecast</summary><div class="forecast"></div></details></div></div>`;
-    // One width whatever is open, so only the height changes; a narrow card is limited by its own size.
-    const width = Math.min(320, this._map.getSize().x - 60);
-    const popup = this._L.popup({ minWidth: width, maxWidth: width, maxHeight: Math.max(200, this._map.getSize().y - 100) })
+    // One width whatever is open, so only the height changes. A narrow card leaves room for the buttons on the left.
+    const width = Math.min(320, this._map.getSize().x - 104);
+    const popup = this._L.popup({
+      minWidth: width, maxWidth: width, maxHeight: Math.max(200, this._map.getSize().y - 100),
+      autoPanPaddingTopLeft: [52, 5], // pan until it is out from under the zoom and Home buttons
+    })
       .setLatLng(latlng)
       .setContent(content)
       .openOn(this._map);
