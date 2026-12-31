@@ -14,9 +14,10 @@ It updates itself: new, changed and expired alerts appear and disappear without 
 
 ### With HACS (the Marketplace in newer releases)
 
-1. Open HACS, then **⋮ → Custom repositories**.
-2. Paste this repository's address and choose the type **Dashboard**.
-3. Download **NWS Alert Map**, then reload your browser.
+1. Open HACS and search for **NWS Alert Map**.
+2. Download it, then reload your browser.
+
+**Not in the search results?** Open **⋮ → Custom repositories**, paste this repository's address, choose the type **Dashboard**, and search again.
 
 ### By hand
 
