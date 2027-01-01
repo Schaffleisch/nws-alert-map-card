@@ -59,12 +59,18 @@ height: 500
 | `basemap` | `color` | `color`, `gray` or `dark`. `dark` also darkens the pop-ups and map controls. Alert colors are not affected. |
 | `height` | `450` | Pixels, or `full` to fill a Panel view. |
 | `refresh` | `120` | Seconds between updates (minimum 30). |
+| `stations` | `true` | Weather station pins once you zoom in (level 8 or closer). Click one for current conditions. In the editor: **Weather stations**. |
+| `marine` | `false` | Also show alerts for the waters off your states. NWS groups these broadly: the whole West Coast is one area. In the editor: **Marine alerts**. |
+| `warnings`, `watches`, `advisories`, `statements` | `true` | `false` hides that class of alert (`statements` covers statements and everything else). The status line counts what is hidden, and the pop-up names it. |
 | `return_home` | none | Minutes without a touch before a moved map goes back home. Without it the map stays where you leave it. |
 
-The map remembers where you moved it, even if the dashboard reloads. The house button under the zoom buttons takes it home.
+The map remembers where you moved it, even if the dashboard reloads. The house button takes it home. With a mouse, the box button under it zooms to a rectangle you drag. On touch screens the zoom and box buttons are hidden: pinch instead.
 
 ## Reading the map
 
+- **Click or tap anywhere:** the alerts there, each with its **Full text**, and an **Outlook**, the daily or hourly NWS forecast for that spot. Open whichever you want. A **long press or right-click** opens the same pop-up with the forecast already open.
+- **Over water:** NWS has no point forecast there, so the Outlook is summarized from its raw grid data, with sea height, plus the NWS marine zone text where there is one.
+- **Station pins:** zoom in to see them. Click one for current conditions; long press or right-click adds the forecast.
 - **Faint fill:** the alert is not in effect yet.
 - **Halo:** a warning issued, extended or enlarged in the last 30 minutes that you haven't opened. It glows in the alert's own color, pulses for a minute, and clicking it clears it. The pop-up marks that alert New or Updated, with the time, and blinks its color bar.
 - **Solid outline:** a polygon NWS drew for that alert.
@@ -77,7 +83,7 @@ The map remembers where you moved it, even if the dashboard reloads. The house b
 
 ## What it contacts
 
-Your browser connects directly to `api.weather.gov` (alerts, zone shapes, and the forecast for a spot you click) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none. The Leaflet 1.9.4 map library is built into the card (BSD 2-Clause license, included in the file), so no code is loaded from another server.
+Your browser connects directly to `api.weather.gov` (alerts, zone shapes, the station list, and the forecast or station report for what you click) and `tile.openstreetmap.org` (background map). OpenStreetMap sees the address you use to reach Home Assistant, because it rejects requests that send none. The Leaflet 1.9.4 map library is built into the card (BSD 2-Clause license, included in the file), so no code is loaded from another server.
 
 ## Don't rely on this alone
 

@@ -1,6 +1,7 @@
 /*
  * nws-alert-map-card: active NWS alerts drawn on a map, for Home Assistant.
  * Hover lists every alert under the pointer; click or tap anywhere for their full text and the forecast.
+ * A long press or right-click opens the same pop-up with the forecast already open.
  * Data comes straight from api.weather.gov, so no integration is required.
  *
  * type: custom:nws-alert-map-card
@@ -12,8 +13,11 @@
  * basemap: gray       # optional: color (default), gray or dark. Alert colors are not affected.
  * height: 450        # optional: map height in pixels, or "full" to fill the page (use a Panel view)
  * refresh: 120        # optional, seconds (minimum 30)
+ * stations: true      # optional: weather station pins once zoomed in; click one for current conditions
+ * marine: false       # optional: true adds alerts for the waters off your states
+ * warnings: true      # optional: false hides that class; likewise watches, advisories and statements
  */
-const VERSION = "36"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "2027.1.1.37"; // shown in the status line, to tell which file the browser loaded
 /*
 Leaflet 1.9.4 (https://leafletjs.com) is included below under this license.
 
@@ -79,7 +83,94 @@ const EVENT_COLORS = {
   "Avalanche Watch": "#f4a460",
   "Avalanche Advisory": "#cd853f",
   "Hydrologic Outlook": "#90ee90",
+  // Marine
+  "Hurricane Force Wind Warning": "#cd5c5c", "Hurricane Force Wind Watch": "#9932cc",
+  "Special Marine Warning": "#ffa500", "Storm Warning": "#9400d3", "Storm Watch": "#ffe4b5",
+  "Gale Warning": "#dda0dd", "Gale Watch": "#ffc0cb",
+  "Small Craft Advisory": "#d8bfd8", "Brisk Wind Advisory": "#d8bfd8",
+  "Hazardous Seas Warning": "#d8bfd8", "Hazardous Seas Watch": "#483d8b",
+  "Heavy Freezing Spray Warning": "#00bfff", "Heavy Freezing Spray Watch": "#bc8f8f",
+  "Freezing Spray Advisory": "#00bfff", "Low Water Advisory": "#a52a2a",
+  "Marine Weather Statement": "#ffdab9",
+  // Coasts and lakeshores
+  "Coastal Flood Warning": "#228b22", "Coastal Flood Watch": "#66cdaa",
+  "Coastal Flood Advisory": "#7cfc00", "Coastal Flood Statement": "#6b8e23",
+  "Lakeshore Flood Warning": "#228b22", "Lakeshore Flood Watch": "#66cdaa",
+  "Lakeshore Flood Advisory": "#7cfc00", "Lakeshore Flood Statement": "#6b8e23",
+  "High Surf Warning": "#228b22", "High Surf Advisory": "#ba55d3",
+  "Rip Current Statement": "#40e0d0", "Beach Hazards Statement": "#40e0d0",
 };
+// The NWS marine colors are pale and sink into a light sea: there, a darker edge and more fill.
+const AT_SEA = /^(Small Craft|Brisk Wind|Hazardous Seas|Gale|Storm W|Hurricane Force|Heavy Freezing Spray|Freezing Spray|Low Water|Special Marine|Marine Weather)/;
+const darker = (hex) => `#${[1, 3, 5].map((i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * 0.55).toString(16).padStart(2, "0")).join("")}`;
+
+const CLASSES = [["warnings", "Warnings"], ["watches", "Watches"], ["advisories", "Advisories"], ["statements", "Statements and other"]];
+const classOf = (event) => (/Warning$/.test(event) ? "warnings" : /Watch$/.test(event) ? "watches" : /Advisory$/.test(event) ? "advisories" : "statements");
+
+// The NWS marine areas off each state, as the alert query names them.
+const MARINE_AREAS = {
+  AK: "PK", AL: "GM", CA: "PZ", CT: "AN", DC: "AN", DE: "AN", FL: "AM,GM", GA: "AM", GU: "PM", HI: "PH", IL: "LM", IN: "LM",
+  LA: "GM", MA: "AN", MD: "AN", ME: "AN", MI: "LS,LM,LH,LE,LC", MN: "LS", MP: "PM", MS: "GM", NC: "AM,AN", NH: "AN", NJ: "AN",
+  NY: "AN,LE,LO,SL", OH: "LE", OR: "PZ", PA: "LE,AN", PR: "AM", RI: "AN", SC: "AM", TX: "GM", VA: "AN", VI: "AM", WA: "PZ",
+  WI: "LS,LM", AS: "PS",
+};
+
+// Station pins: airport-style IDs only, as the directory also lists thousands of road-side sensors.
+const AIRPORT = /^(K[A-Z0-9]{3}|P[AFGHJKMOPTW][A-Z]{2}|TJ[A-Z]{2}|TI[A-Z]{2}|NSTU)$/;
+const PIN_ZOOM = 8;
+const STATION_KEY = "nws-alert-map-stations";
+const STATION_KEEP_MS = 30 * 86400000; // stations rarely change, and the directory takes many requests
+// One state at a time, and never ahead of a forecast: a big state takes twenty requests, and several
+// states at once can hold up what someone is waiting for.
+const stationLists = new Map(); // state -> promise of [id, name, lat, lon]
+let stationQueue = Promise.resolve();
+let asking = 0; // forecast and report lookups in flight
+const whenQuiet = () => new Promise((resolve) => {
+  const check = () => (asking ? setTimeout(check, 250) : resolve());
+  check();
+});
+function keptStations(state) {
+  try {
+    const kept = JSON.parse(localStorage.getItem(`${STATION_KEY} ${state}`));
+    if (kept && Date.now() - kept.at < STATION_KEEP_MS) return kept.list;
+  } catch {
+    /* storage blocked */
+  }
+  return null;
+}
+async function readStations(state) {
+  const list = [];
+  let url = `https://api.weather.gov/stations?state=${state}&limit=500`;
+  for (let page = 0; url && page < 60; page++) {
+    await whenQuiet();
+    const body = await getJson(url);
+    if (!body.features?.length) break; // NWS keeps offering a next page after the last one
+    for (const f of body.features) {
+      const id = f.properties.stationIdentifier;
+      if (!AIRPORT.test(id) || !f.geometry) continue;
+      const [lon, lat] = f.geometry.coordinates;
+      list.push([id, f.properties.name || id, +lat.toFixed(3), +lon.toFixed(3)]);
+    }
+    url = body.pagination?.next;
+  }
+  try {
+    localStorage.setItem(`${STATION_KEY} ${state}`, JSON.stringify({ at: Date.now(), list }));
+  } catch {
+    /* fetched again next time */
+  }
+  return list;
+}
+function stationsOf(state) {
+  if (!stationLists.has(state)) {
+    const kept = keptStations(state);
+    const request = kept ? Promise.resolve(kept) : stationQueue.then(() => readStations(state));
+    if (!kept) stationQueue = request.catch(() => {});
+    request.catch(() => stationLists.delete(state));
+    stationLists.set(state, request);
+  }
+  return stationLists.get(state);
+}
+
 const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc400", Minor: "#2979ff", Unknown: "#757575" };
 const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
 // NWS gives avalanche alerts no severity. A Warning is urgent, so it goes just above the severe ones.
@@ -109,6 +200,8 @@ function readSeen() {
 const isNews = (p) => (p.parameters?.VTEC || []).some((v) => /^\/.\.(NEW|EXT|EXA|EXB)\./.test(v));
 
 const CLICK_WAIT_MS = 300; // raise this for slower double-clickers
+const PINCH_QUIET_MS = 700; // a pinch often leaves one finger to land or lift on its own, which looks like a tap
+const BOX_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:middle" aria-hidden="true"><path d="M3 8V3h5M16 3h5v5M21 16v5h-5M8 21H3v-5"/><path d="M12 8v8M8 12h8"/></svg>`;
 const zoneCache = new Map(); // zone URL -> promise of geometry
 
 const colorFor = (p) => EVENT_COLORS[p.event] || SEVERITY_COLORS[p.severity] || "#757575";
@@ -350,6 +443,9 @@ function getProperties(url, keepMs) {
   const hit = recent.get(url);
   if (hit && Date.now() - hit.at < keepMs) return hit.request;
   const request = askTwice(url).then((body) => body.properties);
+  asking++;
+  const answered = () => asking--;
+  request.then(answered, answered);
   request.catch(() => recent.delete(url));
   recent.set(url, { at: Date.now(), request });
   return request;
@@ -382,6 +478,226 @@ function contains(geometry, x, y) {
   return false;
 }
 
+// NWS gives no point forecast over water, but its raw grid data is there. These turn it into
+// periods shaped like the land ones, so both look the same.
+const WATER_ZONE = /^(AM|AN|GM|LC|LE|LH|LM|LO|LS|PH|PK|PM|PS|PZ|SL)Z/;
+function gridPeriods(grid, timeZone, metric) {
+  const hourly = {}; // hours since 1970 -> that hour's values
+  for (const key of ["temperature", "windSpeed", "windDirection", "skyCover", "weather", "probabilityOfPrecipitation", "waveHeight"]) {
+    for (const { validTime, value } of grid[key]?.values || []) {
+      const [start, length] = validTime.split("/");
+      const [, days, hours] = /P(?:(\d+)D)?(?:T(?:(\d+)H)?)?/.exec(length);
+      const first = Math.floor(Date.parse(start) / 3600000);
+      for (let h = 0; h < (Number(days) || 0) * 24 + (Number(hours) || 0); h++) (hourly[first + h] ??= {})[key] = value;
+    }
+  }
+  const clock = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" });
+  const local = (h) => {
+    const at = Object.fromEntries(clock.formatToParts(h * 3600000).map((x) => [x.type, x.value]));
+    return { date: `${at.year}-${at.month}-${at.day}`, hour: Number(at.hour) };
+  };
+  const isNight = (hour) => hour < 6 || hour >= 18;
+  const now = Math.floor(Date.now() / 3600000);
+  const ahead = Array.from({ length: 168 }, (_, i) => now + i).filter((h) => hourly[h]?.temperature !== undefined);
+
+  const RANKED = { thunderstorms: [9, "Thunderstorms", "tsra"], freezing_rain: [8, "Freezing Rain", "fzra"], sleet: [7, "Sleet", "sleet"],
+    snow: [6, "Snow", "snow"], snow_showers: [6, "Snow Showers", "snow"], rain: [5, "Rain", "rain"], rain_showers: [5, "Rain Showers", "rain_showers"],
+    drizzle: [4, "Drizzle", "rain"], fog: [3, "Fog", "fog"], haze: [2, "Haze", "haze"] };
+  const COVER = ["patchy", "areas", "isolated", "slight_chance", "scattered", "chance", "numerous", "likely", "widespread", "occasional", "definite"];
+  const mean = (list) => list.reduce((a, b) => a + b, 0) / list.length;
+
+  function period(hours, night) {
+    const end = hours[hours.length - 1];
+    const morning = night && hours.length > 1 ? [end + 1, end + 2].filter((h) => hourly[h]?.temperature !== undefined) : [];
+    const read = (key) => hours.map((h) => hourly[h][key]).filter((v) => v !== null && v !== undefined);
+    const temps = read("temperature");
+    const speeds = read("windSpeed").map(metric ? Math.round : mph);
+    const angles = read("windDirection").map((d) => (d * Math.PI) / 180);
+    const angle = (Math.atan2(mean(angles.map(Math.sin)), mean(angles.map(Math.cos))) * 180) / Math.PI;
+    const sky = mean(read("skyCover"));
+    const chance = Math.round(Math.max(0, ...read("probabilityOfPrecipitation")));
+    const waves = read("waveHeight");
+    const seen = read("weather").flat().filter((w) => RANKED[w.weather]);
+    let worst = seen.sort((a, b) => RANKED[b.weather][0] - RANKED[a.weather][0])[0];
+    // A passing hour of fog should not name a half day.
+    if (worst && /fog|haze/.test(worst.weather) && seen.length < Math.min(3, hours.length)) worst = undefined;
+
+    const band = sky <= 5 ? 0 : sky <= 25 ? 1 : sky <= 50 ? 2 : sky <= 69 ? 3 : sky <= 87 ? 4 : 5; // NWS wording bands
+    let words = (night ? ["Clear", "Mostly Clear", "Partly Cloudy", "Mostly Cloudy", "Mostly Cloudy", "Cloudy"]
+      : ["Sunny", "Sunny", "Mostly Sunny", "Partly Sunny", "Mostly Cloudy", "Cloudy"])[band];
+    let code = ["skc", "few", "sct", "bkn", "bkn", "ovc"][band];
+    if (worst) {
+      const showery = worst.weather === "thunderstorms" && seen.some((w) => w.weather === "rain_showers");
+      const same = seen.filter((w) => w.weather === worst.weather || (showery && w.weather === "rain_showers"));
+      const cover = COVER[Math.max(...same.map((w) => COVER.indexOf(w.coverage)))];
+      const light = /^(rain|snow)$/.test(worst.weather) && same.every((w) => w.intensity === "light" || w.intensity === "very_light");
+      const name = showery ? "Showers And Thunderstorms" : `${light ? "Light " : ""}${RANKED[worst.weather][1]}`;
+      words = cover === "slight_chance" ? `Slight Chance ${name}` : cover === "chance" ? `Chance ${name}`
+        : cover === "likely" ? `${name} Likely` : cover === "patchy" ? `Patchy ${name}` : cover === "areas" ? `Areas Of ${name}` : name;
+      code = RANKED[worst.weather][2];
+    } else if (speeds.length && mean(speeds) >= (metric ? 32 : 20)) code = `wind_${code}`;
+
+    const low = Math.min(...speeds), high = Math.max(...speeds);
+    const celsius = night ? Math.min(...temps, ...morning.map((h) => hourly[h].temperature)) : Math.max(...temps);
+    const { date, hour } = local(hours[0]);
+    return {
+      startTime: `${date}T${String(hour).padStart(2, "0")}:00`,
+      temperature: Math.round(metric ? celsius : (celsius * 9) / 5 + 32), temperatureUnit: metric ? "C" : "F",
+      probabilityOfPrecipitation: { value: chance },
+      shortForecast: words,
+      windDirection: angles.length ? COMPASS[Math.round(((angle + 360) % 360) / 22.5) % 16] : "",
+      windSpeed: !speeds.length ? "" : `${low === high ? low : `${low} to ${high}`} ${metric ? "km/h" : "mph"}`,
+      icon: `/${night ? "night" : "day"}/${code}`,
+      seas: waves.length ? `${Math.round(Math.max(...waves) * (metric ? 1 : 3.28084))} ${metric ? "m" : "ft"}` : null,
+    };
+  }
+
+  // Half days, 6 to 6; the small hours belong to the evening before.
+  const halves = [];
+  for (const h of ahead) {
+    const { hour } = local(h);
+    const night = isNight(hour);
+    const date = local(hour < 6 ? h - 6 : h).date;
+    const last = halves[halves.length - 1];
+    if (last && last.date === date && last.night === night) last.hours.push(h);
+    else halves.push({ date, night, hours: [h] });
+  }
+  const today = local(now).date;
+  const daily = halves.slice(0, 8).map((half, i) => {
+    const day = new Date(`${half.date}T12:00`).toLocaleDateString("en-US", { weekday: "long" });
+    const early = local(half.hours[0]).hour;
+    const name = i === 0 ? (half.night ? (early < 6 ? "Overnight" : "Tonight") : early >= 12 ? "This Afternoon" : "Today")
+      : half.night ? (half.date === today ? "Tonight" : `${day} Night`) : day;
+    return { name, ...period(half.hours, half.night) };
+  });
+  return { Daily: daily, Hourly: ahead.slice(0, 24).map((h) => period([h], isNight(local(h).hour))) };
+}
+
+// Current conditions for one station, fetched when its pin is clicked.
+const known = (measure) => (measure && measure.value !== null && measure.value !== undefined ? measure.value : null);
+const fahrenheit = (c) => `${Math.round(c * 9 / 5 + 32)}°F`;
+const mph = (kmh) => Math.round(kmh * 0.621371);
+const COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+
+// Airport reports carry the coded line (METAR) that NWS decoded them from. The decoded
+// copy often drops readings the line has, so the line is read first.
+const SKY = { SKC: [0, "Clear", "skc"], CLR: [0, "Clear", "skc"], FEW: [1, "Mostly Clear", "few"], SCT: [2, "Partly Cloudy", "sct"],
+  BKN: [3, "Mostly Cloudy", "bkn"], OVC: [4, "Cloudy", "ovc"], VV: [5, "Sky Obscured", "fog"] };
+const FALLING = { DZ: "Drizzle", RA: "Rain", SN: "Snow", SG: "Snow", IC: "Ice Crystals", PL: "Sleet", GR: "Hail", GS: "Small Hail", UP: "Precipitation" };
+const IN_AIR = { BR: "Mist", FG: "Fog", FU: "Smoke", HZ: "Haze", VA: "Volcanic Ash", DU: "Dust", SA: "Sand", PO: "Dust Whirls", SQ: "Squalls", SS: "Sandstorm", DS: "Dust Storm" };
+const WEATHER = /^([-+])?(MI|PR|BC|DR|BL|SH|TS|FZ)?((?:DZ|RA|SN|SG|IC|PL|GR|GS|UP)*)(BR|FG|FU|VA|DU|SA|HZ|PO|SQ|FC|SS|DS)?$/;
+
+// What the line says is falling or hanging in the air, as words and an NWS picture name.
+function readWeather(groups) {
+  const words = [];
+  const codes = [];
+  for (const group of groups) {
+    const [whole, strength, kind, falling, other] = WEATHER.exec(group) || [];
+    if (!whole || !(kind === "TS" || falling || other)) continue;
+    const names = (falling.match(/../g) || []).map((c) => FALLING[c]).join(" and ");
+    let said = names;
+    if (kind === "SH") said = `${names || "Rain"} Showers`;
+    if (kind === "FZ") said = `Freezing ${names || IN_AIR[other]}`;
+    if (names && strength) said = `${strength === "-" ? "Light" : "Heavy"} ${said}`;
+    if (kind === "TS") said = names ? `Thunderstorms and ${said}` : "Thunderstorms";
+    if (other === "FC") said = strength === "+" ? "Tornado" : "Funnel Cloud";
+    else if (other && !(kind === "FZ" && !names)) said = [said, IN_AIR[other]].filter(Boolean).join(" and ");
+    words.push(said);
+    codes.push(other === "FC" ? "tornado" : kind === "TS" ? "tsra" : (kind === "FZ" && names) || /PL/.test(falling) ? "fzra" :
+      /SN|SG/.test(falling) ? "snow" : falling ? "rain" : other === "SQ" ? "wind" : "fog");
+  }
+  const order = ["tornado", "tsra", "fzra", "snow", "rain", "wind", "fog"];
+  return words.length ? { words: words.join(", "), code: order.find((c) => codes.includes(c)) } : null;
+}
+
+function readMetar(raw) {
+  const [body, remarks = ""] = ` ${raw.replace(/=\s*$/, "")} `.split(" RMK ");
+  const line = `${body.split(/ (?:BECMG|TEMPO|NOSIG)\b/)[0]} `;
+  const read = {};
+  let m = / (\d{3}|VRB)P?(\d{2,3})(?:GP?(\d{2,3}))?(KT|MPS) /.exec(line);
+  if (m) {
+    const kmh = m[4] === "KT" ? 1.852 : 3.6;
+    read.windSpeed = m[2] * kmh;
+    read.windDirection = m[1] === "VRB" || !Number(m[2]) ? null : Number(m[1]);
+    read.windGust = m[3] ? m[3] * kmh : null;
+  }
+  // The remarks can give tenths of a degree; the main line has whole degrees.
+  const tenths = / T([01])(\d{3})([01])(\d{3}) /.exec(` ${remarks} `);
+  const whole = (text) => Number(text.replace("M", "-"));
+  if (tenths) {
+    read.temperature = (tenths[1] === "1" ? -1 : 1) * tenths[2] / 10;
+    read.dewpoint = (tenths[3] === "1" ? -1 : 1) * tenths[4] / 10;
+  } else if ((m = / (M?\d{2})\/(M?\d{2})? /.exec(line))) {
+    read.temperature = whole(m[1]);
+    if (m[2]) read.dewpoint = whole(m[2]);
+  }
+  if ((m = / A(\d{4}) /.exec(line))) read.barometricPressure = m[1] / 100 * 3386.39;
+  else if ((m = / Q(\d{4}) /.exec(line))) read.barometricPressure = m[1] * 100;
+  if ((m = / [MP]?(?:(\d+) )?(\d+)(?:\/(\d+))?SM /.exec(line))) {
+    read.visibility = (Number(m[1] || 0) + m[2] / (m[3] || 1)) * 1609.34;
+  }
+  const clouds = [...line.matchAll(/ (SKC|CLR|FEW|SCT|BKN|OVC|VV)(?:\d{3}|\/\/\/)?(?:CB|TCU|\/\/\/)?(?= )/g)].map((c) => SKY[c[1]]);
+  const top = clouds.sort((a, b) => b[0] - a[0])[0];
+  read.sky = readWeather(line.trim().split(" ")) || (top ? { words: top[1], code: top[2] } : null);
+  return read;
+}
+
+// NWS picks day or night pictures; a sky read from the line needs the same choice.
+function sunIsDown(lat, lon, time) {
+  const rad = Math.PI / 180;
+  const days = time / 86400000 - 10957.5; // since noon UTC, 1 January 2000
+  const g = (357.529 + 0.98560028 * days) * rad;
+  const sun = (280.459 + 0.98564736 * days + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * rad;
+  const tilt = 23.439 * rad;
+  const dec = Math.asin(Math.sin(tilt) * Math.sin(sun));
+  const ascension = Math.atan2(Math.cos(tilt) * Math.sin(sun), Math.cos(sun));
+  const hour = (280.46061837 + 360.98564736629 * days + lon) * rad - ascension;
+  return Math.sin(lat * rad) * Math.sin(dec) + Math.cos(lat * rad) * Math.cos(dec) * Math.cos(hour) < Math.sin(-0.833 * rad);
+}
+
+function fillFromLine(o, lat, lon) {
+  if (!o.rawMessage) return o;
+  const { sky, ...read } = readMetar(o.rawMessage);
+  const out = { ...o };
+  for (const [key, value] of Object.entries(read)) out[key] = { value };
+  if (known(o.relativeHumidity) === null && read.temperature !== undefined && read.dewpoint !== undefined) {
+    const vapor = (c) => Math.exp(17.625 * c / (243.04 + c));
+    out.relativeHumidity = { value: 100 * vapor(read.dewpoint) / vapor(read.temperature) };
+  }
+  if (sky) {
+    out.textDescription = sky.words;
+    out.icon = `/${sunIsDown(lat, lon, Date.parse(o.timestamp)) ? "night" : "day"}/${sky.code}`;
+  }
+  return out;
+}
+
+// The newest report often carries only some of the readings, with a fuller one a little earlier.
+const OLD_REPORT_MS = 3 * 3600000; // older than this is history, not current conditions
+// NWS also lists interim readings with no METAR. A METAR at most this much older wins over one of those.
+const METAR_LAG_MS = 30 * 60000;
+const inLastHours = (o) => Date.now() - Date.parse(o.timestamp) < OLD_REPORT_MS;
+const hasTemperature = (o) => known(o.temperature) !== null;
+const hasAnything = (o) => Boolean(o.textDescription) ||
+  ["temperature", "windSpeed", "barometricPressure", "visibility", "relativeHumidity"].some((k) => known(o[k]) !== null);
+async function currentReport(id, lat, lon) {
+  const base = `https://api.weather.gov/stations/${id}/observations`;
+  const latest = fillFromLine(await getProperties(`${base}/latest`, 300000), lat, lon);
+  const good = inLastHours(latest) && hasTemperature(latest);
+  if (good && latest.rawMessage) return latest;
+  let features;
+  try {
+    ({ features } = await askTwice(`${base}?limit=36`)); // newest first
+  } catch (err) {
+    if (good) return latest; // an interim reading beats an error
+    throw err;
+  }
+  const reports = features.map((f) => f.properties).filter(inLastHours).map((o) => fillFromLine(o, lat, lon));
+  const newest = reports.find(hasTemperature);
+  const coded = reports.find((o) => o.rawMessage && hasTemperature(o));
+  if (coded && Date.parse(newest.timestamp) - Date.parse(coded.timestamp) <= METAR_LAG_MS) return coded;
+  return newest || reports.find(hasAnything) || null;
+}
+
 // Fields for Home Assistant's visual card editor. Anything left empty uses the card's default.
 const number = (min, max, step = 1) => ({ number: { min, max, step, mode: "box" } });
 const EDITOR_FIELDS = [
@@ -399,6 +715,10 @@ const EDITOR_FIELDS = [
   },
   { name: "height", default: 450, selector: { text: {} }, label: "Map height", helper: 'Pixels, or "full" for a Panel view.' },
   { name: "refresh", default: 120, selector: number(30, 3600), label: "Refresh every (seconds)" },
+  { name: "stations", default: true, selector: { boolean: {} }, label: "Weather stations", helper: "Pins appear once zoomed in; click one for current conditions." },
+  { name: "marine", default: false, selector: { boolean: {} }, label: "Marine alerts", helper: "Adds alerts for the waters off your states." },
+  // Four switches, not one list: the editor shows a switch as on by default, but leaves a list's boxes empty.
+  ...CLASSES.map(([name, label]) => ({ name, default: true, selector: { boolean: {} }, label: `Show ${label.toLowerCase()}` })),
   { name: "return_home", selector: number(1, 1440), label: "Return home after (minutes)", helper: "Empty: the map stays where you leave it." },
 ];
 
@@ -424,6 +744,7 @@ class NwsAlertMapCard extends HTMLElement {
     // The visual editor can leave a cleared field behind as "" or null; that must not override a default.
     const given = Object.entries(config).filter(([, v]) => v !== "" && v !== null && v !== undefined);
     this._config = { height: 450, refresh: 120, zoom: 7, ...Object.fromEntries(given), area };
+    this._classes = new Set(CLASSES.map(([name]) => name).filter((name) => String(this._config[name] ?? true) !== "false"));
     if (height === "full") this._config.height = "full";
     // Settings changed on a card that is already drawn (the editor preview): draw it again.
     if (this._map || this._starting) this._scheduleRebuild();
@@ -445,6 +766,7 @@ class NwsAlertMapCard extends HTMLElement {
     clearTimeout(this._click);
     this._resize?.disconnect();
     clearTimeout(this._homing);
+    this._boxDone?.();
     this._map?.remove();
     this._map = null;
     this._popupLayer = null;
@@ -469,6 +791,7 @@ class NwsAlertMapCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._boxDone?.(); // an armed box listens on the window: let go of it
     clearInterval(this._timer);
     this._timer = null;
     clearTimeout(this._homing); // a discarded card must not forget the view its successor is using
@@ -536,8 +859,16 @@ class NwsAlertMapCard extends HTMLElement {
     else this._map.setView(this._home(), this._config.zoom, { animate: false });
   }
 
+  _shown(a) {
+    return this._classes.has(classOf(a.p.event));
+  }
+
+  _on(setting, unset) {
+    return String(this._config[setting] ?? unset) === "true";
+  }
+
   _alertBounds() {
-    return this._L.geoJSON(this._alerts.filter((a) => a.geometry).map((a) => a.geometry)).getBounds();
+    return this._L.geoJSON(this._alerts.filter((a) => a.geometry && this._shown(a)).map((a) => a.geometry)).getBounds();
   }
 
   // The state the home point is in, from its county code (OKC109 is in OK). Empty where NWS has none.
@@ -602,6 +933,9 @@ class NwsAlertMapCard extends HTMLElement {
         @keyframes news { 50% { border-left-color:transparent; } }
         @media (prefers-reduced-motion: reduce) { .alert.news { animation:none; } }
         .outlook { border-top:1px solid #ccc; margin-top:8px; padding-top:6px; }
+        .current { display:flex; gap:8px; align-items:center; margin:4px 0; }
+        .current .wx { flex:none; display:block; width:40px; height:40px; -webkit-mask-position:center; mask-position:center;
+          -webkit-mask-size:32px; mask-size:32px; -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat; }
         .dim { color:#555; }
         .forecast button { font:inherit; cursor:pointer; margin:6px 6px 4px 0; padding:3px 10px; border:1px solid #bbb; border-radius:4px; background:#fff; }
         .forecast button[aria-pressed="true"] { background:#111; border-color:#111; color:#fff; }
@@ -621,9 +955,18 @@ class NwsAlertMapCard extends HTMLElement {
         #map.dark .leaflet-bar a { background:#101328; color:#22e0f0; border-color:#2b2550; }
         #map.dark .leaflet-control-attribution { background:rgba(16,19,40,.92); color:#aab0d4; }
         #map.dark .leaflet-control-attribution a { color:#22e0f0; }
+        /* Zoom to a box */
+        .boxsheet { position:absolute; inset:0; z-index:750; cursor:crosshair; touch-action:none; }
+        .boxshape { position:absolute; border:2px dashed #0a7ea4; background:rgba(34,224,240,.15); }
+        #map .leaflet-bar a.armed { background:#111; color:#fff; }
+        #map.dark .boxshape { border-color:#22e0f0; }
+        #map.dark .leaflet-bar a.armed { background:#22e0f0; color:#070a16; }
+        /* Where fingers are the pointer, pinch does the zooming. */
+        @media (hover: none) and (pointer: coarse) { .leaflet-top .leaflet-control-zoom, .leaflet-top .boxbar { display:none; } }
       </style>
       <ha-card><div id="map"></div><div id="status">Loading alerts…</div></ha-card>`;
 
+    this._alerts = []; // the pointer can be over the map before the first alerts arrive
     const home = this._home();
     this._map = L.map(root.getElementById("map")).setView(home, this._config.zoom);
     this._touched = this._away = false;
@@ -659,6 +1002,7 @@ class NwsAlertMapCard extends HTMLElement {
       },
     });
     new HomeButton().addTo(this._map);
+    this._addBoxZoom(L);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 18,
       referrerPolicy: "origin", // HA sends no referrer by default and OSM rejects that
@@ -681,19 +1025,45 @@ class NwsAlertMapCard extends HTMLElement {
     this._map.on("mousemove", (e) => {
       // Over a button a click works the button, so don't offer the alert underneath it.
       if (e.originalEvent.target.closest?.(".leaflet-control")) return this._tooltip.remove();
-      this._hover(e.latlng);
+      if (!this._overPin) this._hover(e.latlng);
     });
     this._map.on("mouseout movestart", () => this._tooltip.remove());
     // Runs before Leaflet closes an open pop-up, so a click that only dismisses one stays a dismissal.
     let dismissing = false;
     this._map.on("preclick", () => { dismissing = Boolean(this._popupLayer && this._map.hasLayer(this._popupLayer)); });
     // A double-click starts out as a click, so wait a moment before answering one.
+    const container = this._map.getContainer();
+    let pinching = false;
+    let pinched = 0; // when the last pinch let go
+    for (const type of ["touchstart", "touchend", "touchcancel"]) {
+      container.addEventListener(type, (e) => {
+        if (e.touches.length > 1) {
+          pinching = true;
+          clearTimeout(this._click); // the first finger down may already have counted as a tap
+        } else if (pinching && !e.touches.length) {
+          pinching = false;
+          pinched = Date.now();
+        }
+      }, { capture: true, passive: true });
+    }
+    this._pinchQuiet = () => pinching || Date.now() - pinched < PINCH_QUIET_MS;
+    this._map.createPane("stations").style.zIndex = 450;
+    this._pinRenderer = L.canvas({ pane: "stations", tolerance: 6 });
+    this._pins = L.layerGroup().addTo(this._map);
+    this._map.on("moveend", () => this._drawPins());
     this._map.on("click", (e) => {
       clearTimeout(this._click);
-      if (!dismissing) this._click = setTimeout(() => this._popup(e.latlng), CLICK_WAIT_MS);
+      if (dismissing || this._pinchQuiet()) return;
+      this._click = setTimeout(() => this._popup(e.latlng), CLICK_WAIT_MS);
     });
     this._map.on("dblclick", () => clearTimeout(this._click));
-    const container = this._map.getContainer();
+    // A long press, or a right-click, is the shortcut to the forecast.
+    this._map.on("contextmenu", (e) => {
+      if (e.originalEvent.target.closest?.(".leaflet-control")) return;
+      L.DomEvent.preventDefault(e.originalEvent); // no browser menu over the map
+      clearTimeout(this._click);
+      if (!pinching) this._popup(e.latlng, true);
+    });
     this._map.on("dragstart", () => {
       clearTimeout(this._click);
       container.classList.add("dragging");
@@ -712,7 +1082,10 @@ class NwsAlertMapCard extends HTMLElement {
       const [lat, lon] = this._home();
       const point = `${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`;
       const area = this._config.area || (await this._homeState(point));
-      const query = area ? `area=${area}` : `point=${point}`;
+      const states = area ? area.split(",") : [];
+      const waters = this._on("marine", false) ? states.flatMap((s) => MARINE_AREAS[s]?.split(",") ?? []) : [];
+      const query = area ? `area=${[...new Set([...states, ...waters])].join(",")}` : `point=${point}`;
+      this._states = states;
       const data = await getJson(`https://api.weather.gov/alerts/active?status=actual&${query}`);
 
       let missing = 0;
@@ -735,9 +1108,13 @@ class NwsAlertMapCard extends HTMLElement {
       this._alerts = alerts;
       this._draw();
 
+      this._drawPins();
+      const hidden = alerts.filter((a) => !this._shown(a)).length;
+      const count = alerts.length - hidden;
       status.className = missing ? "error" : "";
       status.textContent =
-        `${alerts.length} active alert${alerts.length === 1 ? "" : "s"} ${area ? `in ${area.replaceAll(",", ", ")}` : "at home"} · checked ${new Date().toLocaleTimeString()}` +
+        `${count} active alert${count === 1 ? "" : "s"} ${area ? `in ${area.replaceAll(",", ", ")}` : "at home"}${waters.length ? " and nearby waters" : ""} · checked ${new Date().toLocaleTimeString()}` +
+        (hidden ? ` · ${hidden} hidden by your settings` : "") +
         (missing ? ` · ${missing} not fully drawn (zone shape unavailable)` : "") +
         ` · card v${VERSION}`;
     } catch (err) {
@@ -755,15 +1132,18 @@ class NwsAlertMapCard extends HTMLElement {
     this._haloOf.clear();
     const seen = readSeen();
     for (const a of this._alerts) {
-      if (!a.geometry) continue;
+      if (!a.geometry || !this._shown(a)) continue;
       const color = colorFor(a.p);
+      const pale = this._config.basemap !== "dark" && AT_SEA.test(a.p.event);
       const later = Date.parse(a.p.onset || a.p.effective) > Date.now(); // not in effect yet: draw it quieter
       this._L
         .geoJSON(a.geometry, {
           interactive: false,
           style: {
-            color, weight: a.fromZones ? 1 : QUIET.has(a.p.event) ? 1.5 : 3, dashArray: a.fromZones ? "4" : null,
-            opacity: later ? 0.6 : 1, fillOpacity: later ? 0.05 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
+            color: pale ? darker(color) : color, fillColor: color,
+            weight: pale ? 1.5 : a.fromZones ? 1 : QUIET.has(a.p.event) ? 1.5 : 3, dashArray: a.fromZones ? "4" : null,
+            opacity: later ? 0.6 : 1,
+            fillOpacity: later ? (pale ? 0.15 : 0.05) : pale ? 0.45 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
           },
         })
         .addTo(this._shapes);
@@ -841,7 +1221,7 @@ class NwsAlertMapCard extends HTMLElement {
   }
 
   _hover(latlng) {
-    const hits = this._at(latlng);
+    const hits = this._at(latlng).filter((a) => this._shown(a));
     this._map.getContainer().classList.toggle("pick", hits.length > 0);
     const popupOpen = this._popupLayer && this._map.hasLayer(this._popupLayer);
     if (!hits.length || popupOpen) return this._tooltip.remove();
@@ -867,8 +1247,12 @@ class NwsAlertMapCard extends HTMLElement {
     }
   }
 
-  _popup(latlng) {
-    const hits = this._at(latlng);
+  _popup(latlng, forecastToo) {
+    const all = this._at(latlng);
+    const hits = all.filter((a) => this._shown(a));
+    // Never let a filtered spot look quiet: name what was left out.
+    const left = [...new Set(all.filter((a) => !this._shown(a)).map((a) => a.p.event))].join(", ");
+    const note = left ? `<div class="dim">Hidden by your settings: ${esc(left)}</div>` : "";
     this._tooltip.remove();
     const news = new Set(hits.filter((a) => this._haloOf.has(a.p.id))); // note them before opening clears the halo
     this._markSeen(hits);
@@ -885,10 +1269,15 @@ class NwsAlertMapCard extends HTMLElement {
           <pre>${esc(unwrap(p.description))}</pre><pre>${esc(unwrap(p.instruction))}</pre></details></div>`;
       })
       .join("");
+    this._open(latlng, note + (html || (note ? "" : "<div>No alerts drawn at this spot.</div>")), forecastToo);
+  }
+
+  // A pop-up with the given content and the Outlook block under it.
+  _open(latlng, html, forecastToo) {
     // Pass an element, not a string: update() would rebuild a string and close the section again.
     const content = document.createElement("div");
     // Same name as the alert texts, so opening one closes the others.
-    content.innerHTML = `${html || "<div>No alerts drawn at this spot.</div>"}
+    content.innerHTML = `${html}
       <div class="outlook"><div class="alert" style="border-color:#0aa2c0"><b>Outlook</b><br>
         <span class="dim where">NWS forecast for this spot</span>
         <details name="alert-text"><summary>Forecast</summary><div class="forecast"></div></details></div></div>`;
@@ -913,7 +1302,7 @@ class NwsAlertMapCard extends HTMLElement {
     };
     content.addEventListener("toggle", (e) => {
       refit();
-      if (!e.target.open) return;
+      if (!e.target.open || e.target.dataset.auto) return;
       e.target.closest(".alert")?.classList.add("read");
       // What was opened may be below the fold, or carried off the top as another text closes.
       reveal(content, e.target.closest(".alert") || e.target);
@@ -923,14 +1312,204 @@ class NwsAlertMapCard extends HTMLElement {
     this._popupLayer = popup;
     const outlook = content.querySelector(".outlook details");
     outlook.addEventListener("toggle", () => {
-      if (!outlook.open) return;
+      if (!outlook.open) return delete outlook.dataset.auto;
       // The forecast arrives later and makes the block tall, so bring it into view again then.
       const settle = () => {
         refit();
-        if (outlook.open) reveal(content, content.querySelector(".outlook .alert"));
+        if (outlook.open && !outlook.dataset.auto) reveal(content, content.querySelector(".outlook .alert"));
       };
       this._forecast(latlng, content.querySelector(".outlook"), popup, settle);
     });
+    if (forecastToo) {
+      outlook.dataset.auto = "yes";
+      outlook.open = true;
+    }
+    return { content, refit: () => this._map?.hasLayer(popup) && refit() };
+  }
+
+  // Station pins appear once zoomed in, and only for the part of the map on screen.
+  async _drawPins() {
+    const map = this._map;
+    if (!map || !this._pins) return;
+    const wanted = () => this._map === map && this._on("stations", true) && map.getZoom() >= PIN_ZOOM;
+    this._overPin = false;
+    if (!wanted()) return void this._pins.clearLayers();
+    const turn = (this._pinTurn = (this._pinTurn || 0) + 1); // a later move or refresh takes over
+    const current = () => wanted() && this._pinTurn === turn;
+    const [lat, lon] = this._home();
+    const home = await this._homeState(`${Number(lat).toFixed(4)},${Number(lon).toFixed(4)}`).catch(() => "");
+    if (!current()) return;
+    this._pins.clearLayers();
+    const states = [...(this._states || [])].sort((a, b) => (b === home) - (a === home));
+    // Ask for all of them now, home first: they queue up in that order.
+    const lists = states.map((state) => stationsOf(state).catch((err) => console.warn("station list unavailable:", state, err)));
+    for (const list of lists) {
+      const stations = await list;
+      if (!current()) return;
+      if (stations) this._addPins(stations);
+    }
+  }
+
+  _addPins(list) {
+    const map = this._map;
+    const view = map.getBounds().pad(0.2);
+    for (const station of list) {
+      const at = [station[2], station[3]];
+      if (!view.contains(at)) continue;
+      const open = (forecastToo) => {
+        clearTimeout(this._click);
+        if (!this._pinchQuiet()) this._showStation(station, forecastToo);
+      };
+      this._L.circleMarker(at, {
+        renderer: this._pinRenderer, radius: 6, color: "#070a16", weight: 2, fillColor: "#22e0f0", fillOpacity: 1,
+        bubblingMouseEvents: false, // a pin click must not also count as a map click
+      })
+        .on("mouseover", () => {
+          this._overPin = true;
+          if (this._popupLayer && map.hasLayer(this._popupLayer)) return;
+          this._tooltip.setLatLng(at).setContent(esc(station[1])).addTo(map);
+        })
+        .on("mouseout", () => { this._overPin = false; this._tooltip.remove(); })
+        .on("click", () => open(false))
+        .on("contextmenu", (e) => { this._L.DomEvent.preventDefault(e.originalEvent); open(true); })
+        .addTo(this._pins);
+    }
+  }
+  async _showStation([id, name, lat, lon], forecastToo) {
+    this._tooltip.remove();
+    const { content, refit } = this._open(this._L.latLng(lat, lon),
+      `<b>${esc(name)}</b><div class="dim">${esc(id)}</div><div class="report">Loading…</div>`, forecastToo);
+    const body = content.querySelector(".report");
+    const outlook = content.querySelector(".outlook details");
+    // With nothing current to show, open the forecast so the click still gets an answer.
+    const silent = () => {
+      body.textContent = "This station isn't reporting conditions right now.";
+      if (content.isConnected && !outlook.open) {
+        outlook.dataset.auto = "yes";
+        outlook.open = true;
+      }
+    };
+    try {
+      const o = await currentReport(id, lat, lon);
+      if (o) body.innerHTML = this._conditions(o);
+      else silent();
+    } catch (err) {
+      console.warn("observation failed:", err);
+      if (err.status === 404) silent();
+      else body.textContent = "Could not load the report. Try again.";
+    }
+    refit();
+  }
+
+  _conditions(o) {
+    const metric = this._hass.config.unit_system?.temperature === "°C";
+    const degrees = (c) => (metric ? `${Math.round(c)}°C` : fahrenheit(c));
+    const speed = (kmh) => (metric ? Math.round(kmh) : mph(kmh));
+    const unit = metric ? "km/h" : "mph";
+    const lines = [];
+    const temp = known(o.temperature);
+    if (temp === null) lines.push("Temperature not reported");
+    const feels = known(o.heatIndex) ?? known(o.windChill);
+    if (feels !== null) lines.push(`Feels like ${degrees(feels)}`);
+    const wind = known(o.windSpeed);
+    if (wind !== null) {
+      const from = known(o.windDirection);
+      const gust = known(o.windGust);
+      lines.push(speed(wind) === 0 ? "Wind calm" :
+        `Wind ${from === null ? "" : `${COMPASS[Math.round(from / 22.5) % 16]} `}${speed(wind)} ${unit}` +
+        (gust === null ? "" : `, gusting ${speed(gust)}`));
+    }
+    const humidity = known(o.relativeHumidity);
+    const dew = known(o.dewpoint);
+    if (humidity !== null) lines.push(`Humidity ${Math.round(humidity)}%${dew === null ? "" : `, dew point ${degrees(dew)}`}`);
+    const pressure = known(o.barometricPressure);
+    if (pressure !== null) lines.push(metric ? `Pressure ${Math.round(pressure / 100)} hPa` : `Pressure ${(pressure / 3386.39).toFixed(2)} inHg`);
+    const visibility = known(o.visibility);
+    if (visibility !== null) lines.push(`Visibility ${Math.round(visibility / (metric ? 1000 : 1609.34))} ${metric ? "km" : "mi"}`);
+    const minutes = Math.max(0, Math.round((Date.now() - Date.parse(o.timestamp)) / 60000));
+    return `<div class="current">${wxIcon({ icon: o.icon, shortForecast: o.textDescription }, this._config.basemap === "dark")}
+      <b>${temp === null ? "" : degrees(temp)} ${esc(o.textDescription || "")}</b></div>
+      ${lines.map((line) => `<div>${esc(line)}</div>`).join("")}
+      <div class="dim">Observed ${minutes < 120 ? `${minutes} min ago` : esc(when(o.timestamp))}</div>`;
+  }
+
+  // Zoom to a box: one press arms it, one drag zooms, then the map pans again. Escape or a
+  // second press gives up.
+  _addBoxZoom(L) {
+    const map = this._map;
+    const control = L.control({ position: "topleft" });
+    control.onAdd = () => {
+      const bar = L.DomUtil.create("div", "leaflet-bar boxbar");
+      const button = L.DomUtil.create("a", "boxzoom", bar);
+      Object.assign(button, { href: "#", title: "Zoom to a box", innerHTML: BOX_ICON });
+      button.setAttribute("role", "button");
+      button.setAttribute("aria-label", "Zoom to a box");
+      button.setAttribute("aria-pressed", "false");
+      L.DomEvent.disableClickPropagation(bar);
+      let sheet = null; // lies over the map while armed, so the drag neither pans it nor opens a pop-up
+      let interrupted = null;
+      const done = () => {
+        sheet?.remove();
+        sheet = null;
+        button.classList.remove("armed");
+        button.setAttribute("aria-pressed", "false");
+        document.removeEventListener("keydown", escape);
+        window.removeEventListener("blur", interrupted);
+      };
+      this._boxDone = done;
+      const escape = (event) => { if (event.key === "Escape") done(); };
+      const arm = () => {
+        map.closePopup();
+        button.classList.add("armed");
+        button.setAttribute("aria-pressed", "true");
+        document.addEventListener("keydown", escape);
+        sheet = L.DomUtil.create("div", "boxsheet", map.getContainer());
+        L.DomEvent.disableClickPropagation(sheet);
+        L.DomEvent.on(sheet, "pointerdown contextmenu", L.DomEvent.stopPropagation);
+        L.DomEvent.on(sheet, "contextmenu", L.DomEvent.preventDefault);
+        let from = null, box = null;
+        // A drag cut short, say by a screen snip taking the focus, never sends its release:
+        // drop the box and go back to panning, without zooming.
+        interrupted = () => { if (from) { from = null; done(); } };
+        window.addEventListener("blur", interrupted);
+        const at = (event) => map.mouseEventToContainerPoint(event);
+        sheet.addEventListener("pointerdown", (event) => {
+          if (!event.isPrimary || event.button !== 0) return;
+          event.preventDefault();
+          sheet.setPointerCapture(event.pointerId);
+          from = at(event);
+          box = L.DomUtil.create("div", "boxshape", sheet);
+        });
+        sheet.addEventListener("pointermove", (event) => {
+          if (!from) return;
+          if (!(event.buttons & 1)) return interrupted(); // let go somewhere we could not see
+          const to = at(event);
+          box.style.left = `${Math.min(from.x, to.x)}px`;
+          box.style.top = `${Math.min(from.y, to.y)}px`;
+          box.style.width = `${Math.abs(to.x - from.x)}px`;
+          box.style.height = `${Math.abs(to.y - from.y)}px`;
+        });
+        sheet.addEventListener("pointerup", (event) => {
+          if (!from) return;
+          const start = from, to = at(event);
+          from = null;
+          box.remove();
+          // A tap or a slip is not a box: stay armed and wait for a real one.
+          if (Math.abs(to.x - start.x) < 12 || Math.abs(to.y - start.y) < 12) return;
+          const bounds = L.latLngBounds(map.containerPointToLatLng(start), map.containerPointToLatLng(to));
+          setTimeout(done); // after the click that follows the release, so the map never sees it
+          map.fitBounds(bounds);
+        });
+        sheet.addEventListener("pointercancel", interrupted);
+        sheet.addEventListener("lostpointercapture", interrupted); // after a normal release there is nothing left to drop
+      };
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (sheet) done(); else arm();
+      });
+      return bar;
+    };
+    control.addTo(map);
   }
 
   // The NWS forecast for the clicked spot, daily or hourly, fetched when it is opened.
@@ -944,30 +1523,46 @@ class NwsAlertMapCard extends HTMLElement {
       const point = await getProperties(`https://api.weather.gov/points/${+lat.toFixed(4)},${+lng.toFixed(4)}`, 3600000);
       const near = point.relativeLocation?.properties;
       if (near) block.querySelector(".where").textContent = `near ${near.city}, ${near.state}`;
-      box.innerHTML = '<button type="button">Daily</button><button type="button">Hourly</button><div></div>';
+      box.textContent = "";
       box.dataset.done = "yes";
+      const metric = this._hass.config.unit_system?.temperature === "°C";
+      const zone = point.forecastZone?.split("/").pop() || "";
+      const fromNws = (url) => async () => (await getProperties(url, 900000)).periods;
+      const units = metric ? "?units=si" : "";
+      let views;
+      if (!WATER_ZONE.test(zone)) {
+        views = [["Daily", fromNws(point.forecast + units)], ["Hourly", fromNws(point.forecastHourly + units)]];
+      } else {
+        const fromGrid = (label) => async () => gridPeriods(await getProperties(point.forecastGridData, 900000), point.timeZone, metric)[label];
+        views = point.forecastGridData ? [["Daily", fromGrid("Daily")], ["Hourly", fromGrid("Hourly")]] : [];
+        // The NWS text for the whole zone. The Great Lakes zones have none.
+        if (!/^(L|SL)/.test(zone) || !views.length) views.push(["Marine", fromNws(`${point.forecastZone}/forecast`)]);
+      }
+      box.innerHTML = `${views.map(([label]) => `<button type="button">${label}</button>`).join("")}<div></div>`;
       const list = box.querySelector("div");
       const buttons = [...box.querySelectorAll("button")];
-      const metric = this._hass.config.unit_system?.temperature === "°C";
       let wanted = "";
-      const show = async (label) => {
+      const show = async ([label, load]) => {
         wanted = label;
         buttons.forEach((button) => button.setAttribute("aria-pressed", button.textContent === label));
         list.textContent = "Loading…";
-        const hourly = label === "Hourly";
         try {
-          const url = hourly ? point.forecastHourly : point.forecast;
-          const { periods } = await getProperties(url + (metric ? "?units=si" : ""), 900000);
+          const periods = await load();
           if (wanted !== label) return; // switched while this was loading
-          list.innerHTML = periods.slice(0, hourly ? 24 : 8).map((p) => this._period(p, hourly)).join("");
+          list.innerHTML = label === "Marine"
+            ? `<div class="dim">Zone ${esc(zone)}</div>${periods.slice(0, 8).map((p) => `<div class="period"><div><b>${esc(p.name)}</b><div class="dim">${esc(p.detailedForecast)}</div></div></div>`).join("")}`
+            : periods.slice(0, label === "Hourly" ? 24 : 8).map((p) => this._period(p, label === "Hourly")).join("");
         } catch (err) {
           console.warn("forecast failed:", err);
-          if (wanted === label) list.textContent = "Could not load the forecast. Try again.";
+          if (wanted === label) {
+            list.textContent = label === "Marine" && err.status === 404
+              ? "NWS has no marine text for these waters here. See weather.gov/marine." : "Could not load the forecast. Try again.";
+          }
         }
         if (this._map?.hasLayer(popup)) refit();
       };
-      buttons.forEach((button) => button.addEventListener("click", () => show(button.textContent)));
-      show("Daily");
+      buttons.forEach((button, i) => button.addEventListener("click", () => show(views[i])));
+      show(views[0]);
     } catch (err) {
       console.warn("forecast failed:", err);
       box.textContent = err.message === "HTTP 404" ? "NWS has no forecast for this spot." : "Could not load the forecast. Close and open it to retry.";
@@ -983,7 +1578,7 @@ class NwsAlertMapCard extends HTMLElement {
     const day = new Date(`${p.startTime.slice(0, 10)}T12:00`).toLocaleDateString([], { weekday: "short" });
     const name = hourly ? `${day} ${hour % 12 || 12} ${hour < 12 ? "AM" : "PM"}` : p.name;
     return `<div class="period">${wxIcon(p, this._config.basemap === "dark")}<div><b>${esc(name)}</b> ${esc(p.temperature)}°${esc(p.temperatureUnit)}${rain ? `, ${esc(rain)}% precip` : ""}
-      <div class="dim">${esc(p.shortForecast)}</div><div class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}</div></div></div>`;
+      <div class="dim">${esc(p.shortForecast)}</div><div class="dim">Wind ${esc(p.windDirection)} ${esc(p.windSpeed)}${p.seas ? `, seas ${esc(p.seas)}` : ""}</div></div></div>`;
   }
 }
 
