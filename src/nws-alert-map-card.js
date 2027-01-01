@@ -17,7 +17,7 @@
  * marine: false       # optional: true adds alerts for the waters off your states
  * warnings: true      # optional: false hides that class; likewise watches, advisories and statements
  */
-const VERSION = "2027.1.1.37"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "2027.1.1.38"; // shown in the status line, to tell which file the browser loaded
 /* @leaflet */
 
 const EVENT_COLORS = {
@@ -928,7 +928,8 @@ class NwsAlertMapCard extends HTMLElement {
 
     this._alerts = []; // the pointer can be over the map before the first alerts arrive
     const home = this._home();
-    this._map = L.map(root.getElementById("map")).setView(home, this._config.zoom);
+    // Quarter steps, so that a zoom box or a fit to the alerts lands close to what was asked for, not a whole step short.
+    this._map = L.map(root.getElementById("map"), { zoomSnap: 0.25 }).setView(home, this._config.zoom);
     this._touched = this._away = false;
     const saved = this._savedView();
     if (saved) {
