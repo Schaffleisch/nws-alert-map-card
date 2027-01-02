@@ -17,7 +17,7 @@
  * marine: false       # optional: true adds alerts for the waters off your states
  * warnings: true      # optional: false hides that class; likewise watches, advisories and statements
  */
-const VERSION = "2027.1.1.39"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "2027.1.2.40"; // shown in the status line, to tell which file the browser loaded
 /*
 Leaflet 1.9.4 (https://leafletjs.com) is included below under this license.
 
@@ -83,8 +83,9 @@ const EVENT_COLORS = {
   "Avalanche Watch": "#f4a460",
   "Avalanche Advisory": "#cd853f",
   "Hydrologic Outlook": "#90ee90",
-  // Not weather. NWS relays it without a map color or a severity, so the color is ours.
+  // Public safety, not weather: NWS relays these without a map color or a severity. All are amber.
   "Child Abduction Emergency": "#ffbf00",
+  "Blue Alert": "#ffbf00",
   // Marine
   "Hurricane Force Wind Warning": "#cd5c5c", "Hurricane Force Wind Watch": "#9932cc",
   "Special Marine Warning": "#ffa500", "Storm Warning": "#9400d3", "Storm Watch": "#ffe4b5",
@@ -176,9 +177,9 @@ function stationsOf(state) {
 const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc400", Minor: "#2979ff", Unknown: "#757575" };
 const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
 // NWS gives avalanche alerts no severity. A Warning is urgent, so it goes just above the severe ones.
-// A Child Abduction Emergency has none either: list it above watches, below severe warnings.
-const BANDED = "Child Abduction Emergency"; // drawn as one outlined area, without its zone lines
-const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : p.event === BANDED ? 2.5 : RANK[p.severity] || 0);
+// Public safety alerts have none either: list them above watches, below severe warnings.
+const OUTLINED = new Set(["Child Abduction Emergency", "Blue Alert"]); // one outlined area, without zone lines
+const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : OUTLINED.has(p.event) ? 2.5 : RANK[p.severity] || 0);
 // Pop-ups and hover lists run worst first: severity, then warning, watch, advisory. (Drawing order differs.)
 const kindOf = (event) => (/Warning$/.test(event) ? 3 : /Watch$/.test(event) ? 2 : /Advisory$/.test(event) ? 1 : 0);
 // Filters for the background tiles only; alert shapes are drawn on a separate layer.
@@ -241,36 +242,88 @@ function span(p) {
 const polygonsOf = (g) =>
   g.type === "Polygon" ? [g.coordinates] : g.type === "MultiPolygon" ? g.coordinates : (g.geometries ?? []).flatMap(polygonsOf);
 
+// The outline of several zones taken together, as closed rings. NWS zone shapes share their border
+// points exactly: an edge that two zones share is inside the area, an edge used once is on the outline.
+function dissolve(polygons) {
+  const edges = new Map(); // "a|b" -> [a, b], for edges seen an odd number of times
+  for (const rings of polygons) {
+    for (const ring of rings) {
+      let last;
+      for (const [x, y] of ring) {
+        const point = `${x.toFixed(4)},${y.toFixed(4)}`;
+        if (last && last !== point) {
+          const id = last < point ? `${last}|${point}` : `${point}|${last}`;
+          if (!edges.delete(id)) edges.set(id, [last, point]);
+        }
+        last = point;
+      }
+    }
+  }
+  const links = new Map(); // point -> ids of the edges that touch it
+  for (const [id, ends] of edges) {
+    for (const end of ends) {
+      if (!links.has(end)) links.set(end, []);
+      links.get(end).push(id);
+    }
+  }
+  const outline = [];
+  for (const [first, [a, b]] of edges) {
+    edges.delete(first);
+    const line = [a, b];
+    for (let at = b; ; line.push(at)) {
+      const id = links.get(at).find((i) => edges.has(i));
+      if (!id) break;
+      const [p, q] = edges.get(id);
+      edges.delete(id);
+      at = p === at ? q : p;
+    }
+    const ring = line.map((point) => point.split(",").map(Number));
+    let area = 0;
+    let length = 0;
+    for (let i = 1; i < ring.length; i++) {
+      area += ring[i - 1][0] * ring[i][1] - ring[i][0] * ring[i - 1][1];
+      length += Math.hypot(ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]);
+    }
+    // Narrower than about 50 m is a crack where two shapes do not quite match, not an island.
+    if (length && Math.abs(area) / length >= 0.0005) outline.push(ring);
+  }
+  return outline;
+}
+
+// Merging a large area takes a moment, and alerts refresh every couple of minutes: do each one once.
+const outlines = new Map(); // zones merged -> their outline
+function outlineOf(a) {
+  if (!a.fromZones) return polygonsOf(a.geometry).flat();
+  const key = `${a.geometry.geometries.length} ${a.p.affectedZones.join(" ")}`;
+  if (!outlines.has(key)) outlines.set(key, dissolve(polygonsOf(a.geometry)));
+  return outlines.get(key);
+}
+
+const SPECK_PX = 14; // a ring smaller than this on screen is left out, unless the whole area is that small
+const DASH_PX = 60; // smaller than this: a plain band, as the dash-dot pattern would be clutter
+
 // A halo glows outside its alert's area only: stroke every outline, then rub out the inside, which
 // also removes the lines between zones.
-function haloRenderer(L, pane, glow = true) {
+function haloRenderer(L, pane) {
   const renderer = L.canvas({ pane });
   renderer._fillStroke = (ctx, layer) => {
     ctx.save();
     ctx.lineJoin = "round";
-    // Neighboring zone shapes do not always meet exactly. A band rubs out a little beyond every edge,
-    // so no cracks show inside it, and is drawn that much wider to make up for it.
-    const gap = glow ? 0 : Math.min(8, 1 + (0.002 * 256 * 2 ** layer._map.getZoom()) / 360); // screen pixels
-    ctx.lineWidth = 12 + 2 * gap; // wider and softer than the outline, in the alert's own color
+    ctx.lineWidth = 12; // wider and softer than the outline, in the alert's own color
     ctx.strokeStyle = ctx.shadowColor = layer.options.haloColor;
-    ctx.shadowBlur = !glow ? 0 : L.Browser.retina ? 20 : 10; // a glow means news
+    ctx.shadowBlur = L.Browser.retina ? 20 : 10;
     ctx.stroke();
     ctx.shadowColor = "transparent";
     // A thin dark edge round the colored band, so that pale colors such as lime still stand out.
-    ctx.lineWidth = 14 + 2 * gap;
+    ctx.lineWidth = 14;
     ctx.strokeStyle = "rgba(0,0,0,.75)";
     ctx.stroke();
-    ctx.lineWidth = 12 + 2 * gap;
+    ctx.lineWidth = 12;
     ctx.strokeStyle = layer.options.haloColor;
     ctx.stroke();
     ctx.globalCompositeOperation = "destination-out";
     ctx.fillStyle = "#000";
     ctx.fill("nonzero");
-    if (gap) {
-      ctx.lineWidth = 2 * gap;
-      ctx.strokeStyle = "#000";
-      ctx.stroke();
-    }
     ctx.restore();
   };
   return renderer;
@@ -1029,10 +1082,12 @@ class NwsAlertMapCard extends HTMLElement {
       this._haloRenderers[pane] = haloRenderer(L, pane);
     }
     this._halos = L.layerGroup().addTo(this._map);
-    // Its own canvas: rubbing out the inside of a whole state must not rub out the halos within it.
+    // Public safety outlines sit under the halos and shapes, out of the way of what is more urgent.
     this._map.createPane("band").style.zIndex = 389;
-    this._bandRenderer = haloRenderer(L, "band", false);
+    this._bandRenderer = L.canvas({ pane: "band" });
     this._bands = L.layerGroup().addTo(this._map);
+    this._outlined = []; // { color, rings } for each one shown
+    this._map.on("zoomend", () => this._drawBands()); // what a ring gets depends on its size on screen
     this._haloOf = new Map(); // alert id -> its halo on the map
     this._firstShown ??= new Map(); // alert id -> when its halo could first be seen
     this._map.on("moveend", () => this._startClocks());
@@ -1146,7 +1201,7 @@ class NwsAlertMapCard extends HTMLElement {
   _draw() {
     this._shapes.clearLayers();
     this._halos.clearLayers();
-    this._bands.clearLayers();
+    this._outlined = [];
     this._haloOf.clear();
     const seen = readSeen();
     for (const a of this._alerts) {
@@ -1154,29 +1209,24 @@ class NwsAlertMapCard extends HTMLElement {
       const color = colorFor(a.p);
       const pale = this._config.basemap !== "dark" && AT_SEA.test(a.p.event);
       const later = Date.parse(a.p.onset || a.p.effective) > Date.now(); // not in effect yet: draw it quieter
-      const banded = a.p.event === BANDED;
+      const banded = OUTLINED.has(a.p.event);
       this._L
         .geoJSON(a.geometry, {
           interactive: false,
           style: {
-            color: pale ? darker(color) : color, fillColor: color, stroke: !banded, // the band is its outline
+            color: pale ? darker(color) : color, fillColor: color, stroke: !banded, // the outline replaces the zone lines
             weight: pale ? 1.5 : a.fromZones ? 1 : QUIET.has(a.p.event) ? 1.5 : 3, dashArray: a.fromZones ? "4" : null,
             opacity: later ? 0.6 : 1,
             fillOpacity: banded ? 0.08 : later ? (pale ? 0.15 : 0.05) : pale ? 0.45 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
           },
         })
         .addTo(this._shapes);
-      if (banded) {
-        this._L
-          .polygon(this._L.GeoJSON.coordsToLatLngs(polygonsOf(a.geometry), 2), {
-            renderer: this._bandRenderer, interactive: false, haloColor: color, weight: 40,
-          })
-          .addTo(this._bands);
-      }
+      if (banded) this._outlined.push({ color, rings: this._L.GeoJSON.coordsToLatLngs(outlineOf(a), 1) });
       if (a.p.event.endsWith("Warning") && isNews(a.p) && Date.now() - Date.parse(a.p.sent) < FRESH_MS && !seen.includes(a.p.id)) {
         this._addHalo(a);
       }
     }
+    this._drawBands();
     const bounds = this._alertBounds();
     const fit = String(this._config.fit) === "true"; // accept true or "true"
     if (fit && !this._fitted && bounds.isValid()) {
@@ -1184,6 +1234,29 @@ class NwsAlertMapCard extends HTMLElement {
       this._fitted = true;
     }
     this._startClocks();
+  }
+
+  // A dark casing, a solid band, and a dash-dot line along its middle.
+  _drawBands() {
+    this._bands.clearLayers();
+    for (const { color, rings } of this._outlined) {
+      const sized = rings
+        .map((ring) => {
+          const box = this._L.latLngBounds(ring);
+          const size = this._map.project(box.getSouthEast()).subtract(this._map.project(box.getNorthWest()));
+          return [ring, Math.max(size.x, size.y)];
+        })
+        .sort((a, b) => b[1] - a[1]);
+      const shown = sized.filter(([, px], i) => i === 0 || px >= SPECK_PX);
+      const line = (ring, style) =>
+        this._L.polyline(ring, { ...style, smoothFactor: 2.5, renderer: this._bandRenderer, interactive: false }).addTo(this._bands);
+      // All casings, then all bands, so islands close together run into one shape instead of stripes.
+      for (const [ring, px] of shown) line(ring, { color: "#000", opacity: 0.75, weight: px < DASH_PX ? 5 : 9 });
+      for (const [ring, px] of shown) line(ring, { color, opacity: 1, weight: px < DASH_PX ? 3 : 7 });
+      for (const [ring, px] of shown) {
+        if (px >= DASH_PX) line(ring, { color: "#000", opacity: 1, weight: 2, dashArray: "14 6 2 6", lineCap: "butt" });
+      }
+    }
   }
 
   _addHalo(a) {
