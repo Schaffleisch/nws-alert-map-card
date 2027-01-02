@@ -17,7 +17,7 @@
  * marine: false       # optional: true adds alerts for the waters off your states
  * warnings: true      # optional: false hides that class; likewise watches, advisories and statements
  */
-const VERSION = "2027.1.1.38"; // shown in the status line, to tell which file the browser loaded
+const VERSION = "2027.1.1.39"; // shown in the status line, to tell which file the browser loaded
 /* @leaflet */
 
 const EVENT_COLORS = {
@@ -43,6 +43,8 @@ const EVENT_COLORS = {
   "Avalanche Watch": "#f4a460",
   "Avalanche Advisory": "#cd853f",
   "Hydrologic Outlook": "#90ee90",
+  // Not weather. NWS relays it without a map color or a severity, so the color is ours.
+  "Child Abduction Emergency": "#ffbf00",
   // Marine
   "Hurricane Force Wind Warning": "#cd5c5c", "Hurricane Force Wind Watch": "#9932cc",
   "Special Marine Warning": "#ffa500", "Storm Warning": "#9400d3", "Storm Watch": "#ffe4b5",
@@ -134,7 +136,9 @@ function stationsOf(state) {
 const SEVERITY_COLORS = { Extreme: "#d50000", Severe: "#ff6d00", Moderate: "#ffc400", Minor: "#2979ff", Unknown: "#757575" };
 const RANK = { Extreme: 4, Severe: 3, Moderate: 2, Minor: 1, Unknown: 0 };
 // NWS gives avalanche alerts no severity. A Warning is urgent, so it goes just above the severe ones.
-const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : RANK[p.severity] || 0);
+// A Child Abduction Emergency has none either: list it above watches, below severe warnings.
+const BANDED = "Child Abduction Emergency"; // drawn as one outlined area, without its zone lines
+const rankOf = (p) => (p.event === "Avalanche Warning" ? 3.5 : p.event === BANDED ? 2.5 : RANK[p.severity] || 0);
 // Pop-ups and hover lists run worst first: severity, then warning, watch, advisory. (Drawing order differs.)
 const kindOf = (event) => (/Warning$/.test(event) ? 3 : /Watch$/.test(event) ? 2 : /Advisory$/.test(event) ? 1 : 0);
 // Filters for the background tiles only; alert shapes are drawn on a separate layer.
@@ -199,26 +203,34 @@ const polygonsOf = (g) =>
 
 // A halo glows outside its alert's area only: stroke every outline, then rub out the inside, which
 // also removes the lines between zones.
-function haloRenderer(L, pane) {
+function haloRenderer(L, pane, glow = true) {
   const renderer = L.canvas({ pane });
   renderer._fillStroke = (ctx, layer) => {
     ctx.save();
     ctx.lineJoin = "round";
-    ctx.lineWidth = 12; // wider and softer than the outline, in the alert's own color
+    // Neighboring zone shapes do not always meet exactly. A band rubs out a little beyond every edge,
+    // so no cracks show inside it, and is drawn that much wider to make up for it.
+    const gap = glow ? 0 : Math.min(8, 1 + (0.002 * 256 * 2 ** layer._map.getZoom()) / 360); // screen pixels
+    ctx.lineWidth = 12 + 2 * gap; // wider and softer than the outline, in the alert's own color
     ctx.strokeStyle = ctx.shadowColor = layer.options.haloColor;
-    ctx.shadowBlur = L.Browser.retina ? 20 : 10;
+    ctx.shadowBlur = !glow ? 0 : L.Browser.retina ? 20 : 10; // a glow means news
     ctx.stroke();
     ctx.shadowColor = "transparent";
     // A thin dark edge round the colored band, so that pale colors such as lime still stand out.
-    ctx.lineWidth = 14;
+    ctx.lineWidth = 14 + 2 * gap;
     ctx.strokeStyle = "rgba(0,0,0,.75)";
     ctx.stroke();
-    ctx.lineWidth = 12;
+    ctx.lineWidth = 12 + 2 * gap;
     ctx.strokeStyle = layer.options.haloColor;
     ctx.stroke();
     ctx.globalCompositeOperation = "destination-out";
     ctx.fillStyle = "#000";
     ctx.fill("nonzero");
+    if (gap) {
+      ctx.lineWidth = 2 * gap;
+      ctx.strokeStyle = "#000";
+      ctx.stroke();
+    }
     ctx.restore();
   };
   return renderer;
@@ -977,6 +989,10 @@ class NwsAlertMapCard extends HTMLElement {
       this._haloRenderers[pane] = haloRenderer(L, pane);
     }
     this._halos = L.layerGroup().addTo(this._map);
+    // Its own canvas: rubbing out the inside of a whole state must not rub out the halos within it.
+    this._map.createPane("band").style.zIndex = 389;
+    this._bandRenderer = haloRenderer(L, "band", false);
+    this._bands = L.layerGroup().addTo(this._map);
     this._haloOf = new Map(); // alert id -> its halo on the map
     this._firstShown ??= new Map(); // alert id -> when its halo could first be seen
     this._map.on("moveend", () => this._startClocks());
@@ -1090,6 +1106,7 @@ class NwsAlertMapCard extends HTMLElement {
   _draw() {
     this._shapes.clearLayers();
     this._halos.clearLayers();
+    this._bands.clearLayers();
     this._haloOf.clear();
     const seen = readSeen();
     for (const a of this._alerts) {
@@ -1097,17 +1114,25 @@ class NwsAlertMapCard extends HTMLElement {
       const color = colorFor(a.p);
       const pale = this._config.basemap !== "dark" && AT_SEA.test(a.p.event);
       const later = Date.parse(a.p.onset || a.p.effective) > Date.now(); // not in effect yet: draw it quieter
+      const banded = a.p.event === BANDED;
       this._L
         .geoJSON(a.geometry, {
           interactive: false,
           style: {
-            color: pale ? darker(color) : color, fillColor: color,
+            color: pale ? darker(color) : color, fillColor: color, stroke: !banded, // the band is its outline
             weight: pale ? 1.5 : a.fromZones ? 1 : QUIET.has(a.p.event) ? 1.5 : 3, dashArray: a.fromZones ? "4" : null,
             opacity: later ? 0.6 : 1,
-            fillOpacity: later ? (pale ? 0.15 : 0.05) : pale ? 0.45 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
+            fillOpacity: banded ? 0.08 : later ? (pale ? 0.15 : 0.05) : pale ? 0.45 : a.fromZones || QUIET.has(a.p.event) ? 0.15 : 0.3,
           },
         })
         .addTo(this._shapes);
+      if (banded) {
+        this._L
+          .polygon(this._L.GeoJSON.coordsToLatLngs(polygonsOf(a.geometry), 2), {
+            renderer: this._bandRenderer, interactive: false, haloColor: color, weight: 40,
+          })
+          .addTo(this._bands);
+      }
       if (a.p.event.endsWith("Warning") && isNews(a.p) && Date.now() - Date.parse(a.p.sent) < FRESH_MS && !seen.includes(a.p.id)) {
         this._addHalo(a);
       }

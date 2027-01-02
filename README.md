@@ -75,6 +75,7 @@ The map remembers where you moved it, even if the dashboard reloads. The house b
 - **Halo:** a warning issued, extended or enlarged in the last 30 minutes that you haven't opened. It glows in the alert's own color, pulses for a minute, and clicking it clears it. The pop-up marks that alert New or Updated, with the time, and blinks its color bar.
 - **Solid outline:** a polygon NWS drew for that alert.
 - **Dashed outline:** the alert has no polygon, so the card draws the whole forecast or county zones it names. That covers most watches and advisories, and some warnings too. The style shows where the shape came from, not how serious the alert is.
+- **Amber outline:** a Child Abduction Emergency (AMBER Alert), drawn round the whole area without county lines. It appears only for states in `area`.
 - **Red status bar:** an update failed or a shape could not be loaded. Do not treat the map as current.
 
 ## Building
